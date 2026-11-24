@@ -1,0 +1,9 @@
+# Original assignment (not part of the solution source)
+refurbed_-_Backend_take_home_assignment.pdf
+
+# Build artifacts
+/notify
+/bin/
+*.test
+*.out
+coverage.*
