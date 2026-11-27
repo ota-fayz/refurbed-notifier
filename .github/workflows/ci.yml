@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Go ${{ matrix.go }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        # Latest patch of each supported release branch (D27, LANG-3).
+        go: ['1.26.x', '1.27.x']
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: ${{ matrix.go }}
+          check-latest: true
+
+      - name: Show toolchain
+        run: go version
+
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Files not formatted with gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go build
+        run: go build ./...
+
+      - name: go test
+        run: go test ./...
+
+      - name: go test -race
+        env:
+          CGO_ENABLED: '1'
+        run: go test -race ./...
+
+      - name: LANG-1 standard-library-only runtime
+        run: scripts/lang-checks.sh lang1
+
+      - name: LANG-2 test-only dependencies stay test-only
+        run: scripts/lang-checks.sh lang2
+
+      - name: LANG-3 go directive
+        run: scripts/lang-checks.sh lang3

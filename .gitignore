@@ -1,6 +1,9 @@
 # Original assignment (not part of the solution source)
 refurbed_-_Backend_take_home_assignment.pdf
 
+# macOS
+.DS_Store
+
 # Build artifacts
 /notify
 /bin/
