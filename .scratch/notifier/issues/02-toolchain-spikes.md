@@ -75,3 +75,70 @@ HTTP/1, `Body.Close` after reading `read` bytes. "reuse" means a second request 
 - The Go HTTP/2 server does send the oversized headers (its write fails with "client disconnected"); it does not substitute a small error response. Both protocols therefore give category 2 (error, nil response), and the error texts contain no URL.
 - **Notes for ticket 08.** (1) On HTTP/2 the client tears down the **whole connection** (`ConnectionError`), so other in-flight streams on it also fail as category 2. (2) The concrete HTTP/2 error type differs between versions (`http.http2ConnectionError` on 1.26, `http2.ConnectionError` on 1.27). Tests must assert only "non-nil error and nil response", never the type.
 
+
+**2026-11-27, follow-up experiments for F1 and F2.** Same setup as above: throwaway scratchpad module, macOS arm64, Go 1.26.11 and 1.27.4, no repository code. Stability: F1 tests 200 plain and 50 `-race` runs per toolchain; F2 30 plain and 10 `-race` runs; the whole spike suite 20 plain and 5 `-race` runs per toolchain. All green.
+
+### F2 experiment: non-replayable request body
+
+**Setup.** A raw HTTP/2-over-TLS receiver on memnet (ALPN `h2`) answers each complete POST (END_STREAM seen) with `:status 200`, `RST_STREAM(PROTOCOL_ERROR)` or `RST_STREAM(REFUSED_STREAM)`. Body kinds:
+
+- *Replayable:* `http.NewRequestWithContext(..., bytes.NewReader(msg))`. `GetBody` is set; an empty message becomes `http.NoBody`.
+- *Non-replayable:* `Body = io.NopCloser(bytes.NewReader(msg))`, `ContentLength = len(msg)`, `GetBody = nil`.
+
+"warm" means one successful request first, so the target request goes over a cached, reused HTTP/2 connection. The receiver answers 200 after 100 resets as a safety cap.
+
+| Case: target POSTs the receiver saw / dials / outcome | 1.26.11 | 1.27.4 |
+| --- | --- | --- |
+| PROTOCOL_ERROR after a full POST, replayable, len 0 and 7, cold and warm | **101 / 101 / resent until the cap; 0 s fake time** | 1 / 1 / error (cat 2) |
+| PROTOCOL_ERROR after a full POST, non-replayable, len 0 and 7, cold and warm | 1 / 1 / error: `http2: Transport: cannot retry err [... PROTOCOL_ERROR ...] after Request.Body was written` | 1 / 1 / error (cat 2) |
+| REFUSED_STREAM (safe by protocol), replayable, warm | 35 / 5 / resent with backoff until the 5 min test deadline | 35 / 5 / same |
+| REFUSED_STREAM, non-replayable, warm | 1 / 1 / error: `cannot retry err [... REFUSED_STREAM ...]` | 1 / 1 / same |
+| HTTP/1 reused connection, first write fails with 0 bytes written, replayable | delivered; 1 POST; 2 dials (safe retry) | same |
+| HTTP/1 reused connection, pre-write failure, non-replayable | **not retried:** error, 0 POSTs | same |
+| HTTP/2 reused connection, pre-write failure, either body | not retried: error, 0 POSTs | same |
+
+- **The control reproduces F2 and shows it is worse than first reported.** On 1.26 the PROTOCOL_ERROR resend is **unbounded and immediate**, on a new connection each time. The `http2debug` log shows the HTTP/2 layer's retry-0 message (`RoundTrip retrying after failure`) 99 times, so its 7-attempt limit and its backoff never apply. With a replayable body, empty messages included, a 1.26 client facing such a peer resends the same POST until the attempt timeout T, in real time. 1.27 does not resend after PROTOCOL_ERROR.
+- **`GetBody == nil` prevents every resend after request bytes were sent**, on both versions, for non-empty and empty payloads. An empty payload must use a non-`NoBody` reader, because `NoBody` is always treated as replayable.
+- **Cost: it also removes the safe retries.**
+  - The HTTP/1 pre-write retry on a reused connection (`nothingWrittenError`) needs `GetBody`, so that message now fails as category 2 although the receiver never saw it.
+  - HTTP/2 REFUSED_STREAM and GOAWAY resends are refused as well. With a replayable body they are bounded only by T (35 POSTs in 5 minutes against a peer that always refuses).
+  - HTTP/2 never retried the pre-write failure case anyway.
+- **Wire framing of an empty non-replayable body:** HTTP/1 sends `Transfer-Encoding: chunked` with an empty chunked body instead of `Content-Length: 0` (`Content-Length: 0` is sent only for `NoBody`). LIB-NIL2 allows "an equivalent empty body", but spec §4.6 step 2 and the LIB-NIL2 row say `Content-Length: 0`.
+- **Recommendation (decision for the requirements owner):** build every request non-replayable: `Body = io.NopCloser(bytes.NewReader(msg))`, `ContentLength = int64(len(msg))`, `GetBody = nil`, the same for empty messages. The transport then never resends a POST on any protocol or version, so the receiver sees at most one request per admitted message. The price is that a pre-write failure on a reused HTTP/1 connection becomes a category-2 failure. `IdleConnTimeout` (30 s, below common receiver keep-alive timeouts) and the transport's own detection of closed idle connections keep that window small. The alternative, keeping `NoBody` for empty messages to retain `Content-Length: 0`, leaves empty messages exposed to the 1.26 resend loop.
+
+### F1 prototype: transport-owned connection registry
+
+**Prototype.** A wrapper around the transport's `DialContext`:
+
+- **Dial.** If the registry is closed, refuse without dialing. Otherwise dial; then, under the mutex, if shutdown began during the dial, close the new connection and return an error; else register it.
+- **Connection.** `regConn.Close` deregisters, then closes the underlying `net.Conn` once.
+- **Shutdown.** `closeAll()` runs in the last worker after `Transport.CloseIdleConnections`. Under the mutex it sets `closed` and takes the set; outside the mutex it closes every tracked connection.
+- **Goroutines.** No goroutine and no `go` statement.
+
+| Scenario: open conns when finish returns / client transport goroutines after settling / fake time to all closed | 1.26.11 | 1.27.4 |
+| --- | --- | --- |
+| C = 4 interrupted attempts, then finish. HTTP/1 and TLS/HTTP/1, with or without registry | 0 / 0 / 0 | 0 / 0 / 0 |
+| Same, TLS/HTTP/2, **without** registry (control) | **1 / 1 / 30 s** (F1 reproduced) | **1 / 1 / 30 s** |
+| Same, TLS/HTTP/2, **with** registry | 0 / 0 / 0 (registry closed 1) | 0 / 0 / 0 (registry closed 1) |
+| Idle pooled connections after 3 deliveries, all three protocols | 0 / 0 / 0 | 0 / 0 / 0 |
+| A dial blocked when shutdown starts, completing after it, all three protocols | refused and closed, 0 open | same |
+| A request after shutdown | `notifier: client closed`, 0 new dials | same |
+| 1.27 post-close drain in progress at shutdown (HTTP/1, early `Body.Close`) | n/a (no drain) | registry closed the draining connection: 0 open, 0 s |
+| `MaxConnsPerHost = 2`, 8 concurrent hanging requests | peak registered 2 | peak registered 2 |
+| HTTP proxy (`Transport.Proxy` = fixed URL) | proxy dialled through the wrapper; absolute request-URI; 0 open after finish | same |
+
+- **Result.** With the registry, no underlying client connection and no client transport goroutine remains after finish. Finish takes 0 fake time, so Close never waits for `IdleConnTimeout`. Late and post-shutdown dials never survive, and no goroutine is added. No races or deadlocks were found: the only `-race` reports were in the test harness, a `TLSConfig` mutation after `ServeTLS` and an unsynchronised read of a counter; both were fixed.
+- **Resources and concurrency.**
+  - **Memory.** One small wrapper plus one map entry per live connection; at most `MaxConnsPerHost` = C (≤ 64) plus dials in flight.
+  - **Locking.** One mutex, taken on dial completion, on connection close and once at finish. Connection closes happen outside it.
+  - **Finish cost.** `closeAll` costs O(open connections) non-blocking `Close` calls in the last worker, before `done` is closed.
+  - **Closure style.** Connections still busy at finish, such as the HTTP/2 connection with a cancelled stream, are closed abortively (raw socket close, no TLS close_notify). Idle connections are closed earlier and gracefully by `CloseIdleConnections`.
+  - **Optional interfaces.** The wrapper hides `*net.TCPConn`'s optional interfaces (`ReaderFrom`, `CloseWrite`) from the transport. Request writes go through `bufio`, and `CloseWrite` is used only for 101 upgrade bodies, so there is no functional effect.
+- **Not covered.** HTTPS through a CONNECT proxy and SOCKS proxies were not exercised; they use the same `DialContext`, so they are covered by construction. Linux was not run.
+- **Side effect.** With the registry, the LIB-T1 wait bound from S2 (50 ms, the 1.27 drain) is no longer needed: shutdown closes a draining connection directly.
+- **Recommendation.** Adopt the registry. It keeps LIB-T1 and AD5 H7 as written, for HTTP/2 too, with no post-Close cleanup window. A bounded 30 s window (option (a) above) is not needed.
+
+### Harness rules added by these experiments (tickets 03, 07, 08, 09)
+
+4. `net.Pipe` is unbuffered. A raw receiver must write from a separate goroutine and keep reading, or client and receiver block writing to each other. The client then waits on a mutex, which `synctest` does not count as durable, so the test hangs instead of reporting a deadlock.
+5. A "never answers" `http.Server` handler must end with `panic(http.ErrAbortHandler)` after its context ends. Returning normally lets net/http write a 200, which a TLS client can still read after its own `close_notify`. This happened once in 100 runs.
