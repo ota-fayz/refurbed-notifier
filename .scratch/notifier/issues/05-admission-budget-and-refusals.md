@@ -66,7 +66,7 @@ No production code changed in this ticket.
 | 1 | LIB-Q3 | `TestAdmissionBudget_CountNotBytes`: Q empty and Q S-byte messages each fill the queue. |
 | 1 | LIB-NIL4 | `TestNil_UsesBudget`: Q nil messages fill it; all C + Q are delivered. |
 | 1 | LIB-N1 | `TestNotify_NonBlockingWhenFull`: 1 000 refusals take 0 fake time. A real-time subtest makes 10⁴ refusals against a never-answering receiver: ≈ 0.8–1.5 ms in total, slowest call ≈ 200 ns (bounds 2 s / 100 ms). |
-| 1 | LIB-N2 | `TestBurst_BoundedAndAccounted`: N = 100·(Q + C) = 2 000 from 8 goroutines. `Unfinished()` is read after every call (admission is the only step that raises it) and stays ≤ Q + C; refused + outcomes = N; both are non-zero. |
+| 1 | LIB-N2 | `TestBurst_BoundedAndAccounted`: the `held` subtest is the exact high-water mark, and `completing` gives the accounting (N = 100·(Q + C) = 2 000; refused + outcomes = N). See the high-water-mark correction below. |
 | 2 | LIB-F3a | `TestNotify_AdmissionPrecedence`: the full {oversized, valid} × {open with free places, open with the budget full, draining, finished} table. Draining is also full, so checking the budget before the state is detected. |
 | 2 | LIB-F3 | `TestNotify_ReturnShape`: the signature is checked at compile time; the three sentinels are mutually distinct; one call of each kind; admission errors give no outcome and no handler call. |
 | 2 | LIB-F6a | `TestNotify_QueueFullImmediate`: refusal at fake time 0; the caller then changes its buffer; the receiver sees neither the refused nor the changed content. |
@@ -141,6 +141,56 @@ No production code changed in this ticket.
 - shared helpers moved into the harness files.
 
 **Limitations:**
-- LIB-N2's peak is a sample after every call, not an in-library high-water mark; it relies on admission being the only increment.
+- LIB-N2: superseded by the high-water-mark correction below.
 - The P4 heap bound includes a fixed 512 KiB allowance, measured overhead ≈ 0.1 MB.
 - The N1 real-time bounds are deliberately generous, for CI machines.
+
+**2026-11-28: high-water-mark correction (LIB-N2); committed on main separately, not pushed; CI pending.** Status stays `ready-for-agent` and the boxes stay unchecked until GitHub Actions passes.
+
+**Finding.** The original `TestBurst_BoundedAndAccounted` used a receiver that answers after 10 ms, and its senders slept 1 ms every 50 calls. Workers therefore completed messages during the burst. A completion could land between an admission and the `Unfinished()` sample that followed it, so the sampled maximum was only a **lower bound** on the true peak. It did not prove the Q + C bound. No production invariant was violated.
+
+**`held` subtest (new): the exact high-water mark.**
+- **No completions during a round.** The receiver holds every request; `holdingReceiver.release` lets exactly one through, and nothing calls it during a round. No message can reach an outcome, so `Unfinished()` can only rise, and its value after the round is the round's high-water mark. The test also asserts that the outcome count is unchanged across each round.
+- **Each round.** 32 goroutines, released together by a start barrier, make 50 calls each (1 600 calls). Exactly as many must be admitted as there are free places, the rest must get `ErrQueueFull`, and `Unfinished()` must end at **exactly Q + C** (20), never higher. An overshoot could not be undone without a completion, so it would show in both checks.
+- **Between rounds.** The test releases an exact number of held requests (0, 1, 3, C, 2), then calls `synctest.Wait`. It asserts that exactly that many new outcomes exist and exactly that many places are free before the next round starts.
+- **At the end.** After `releaseAll` and `Close`, outcomes = Q + C + released: every admitted message has exactly one outcome.
+
+**`completing` subtest (the original run).** It stays for exact outcome accounting with completions during the burst: refused + outcomes = N, and both are non-zero. Its `Unfinished()` maximum is now named and documented as a lower bound.
+
+**Mutation check** (Go 1.26.11, rerun against the final tests, all files restored). All 17 were caught, every one by clean failures: no deadlock panic, no timeout, no build failure. The no-op control passed. Failing tests or subtests for each:
+
+| # | Mutation | Failing |
+| --- | --- | --- |
+| 1 | budget Q + C + 1 | 24 |
+| 2 | in-flight counted against Q | 27 |
+| 3 | budget one short | 27 |
+| 4 | state checked before size | 3 |
+| 5 | budget checked before state | 4 |
+| 6 | no budget check | 25 |
+| 7 | size limit off by one | 10 |
+| 8 | copy before reserve | 2 |
+| 9 | refused copies retained | 2 |
+| 10 | place freed before the handler returns | 2 |
+| 11 | C + 1 workers | 11 |
+| 12 | default Q 1 000 | 2 |
+| 13 | default C 15 | 2 |
+| 14 | `reserve` without the ledger mutex | 15 race reports under `-race` |
+| 15 | 2C semaphore, HTTP/1 variants | 3 |
+| 16 | budget leaks one place | 17 |
+| 17 | check-then-act gap (new) | 3 |
+
+**Mutation 17, the check-then-act gap.** The budget is checked, `mu` is released and re-acquired, and then the count is raised. Every access stays under `mu`, so the **race detector cannot see it**: under `-race`, `TestConcurrentNotify_Race`, `TestRefusalStorm_RetainedWithinBudget` and `TestRefusedNotify_ZeroAllocs` all pass with it. In a focused 50-run check, `held` caught it in 50 of 50 runs, plain and under `-race` (32–40 admitted for 20 free places). The sampled `completing` subtest caught it in 48 of 50. Budget Q + C + 1 was caught in 50 of 50 runs by both.
+
+**Verification.** On Go 1.26.11 and 1.27.4, all of these pass:
+- gofmt, vet, build;
+- `go test ./...` (≈ 2.2–2.4 s);
+- `-race` × 3 (≈ 36–37 s);
+- 20 repeated runs (≈ 42–43 s);
+- `TestBurst_BoundedAndAccounted` 50 times plain and 50 times under `-race`;
+- LANG-1/2/3.
+
+**Diff review:**
+- Only `admission_test.go` and this ticket file changed; no production Go file changed.
+- All 117 acceptance criteria remain assigned exactly once.
+- No other ticket and no dependency changed.
+

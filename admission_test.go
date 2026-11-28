@@ -241,50 +241,135 @@ func TestNotify_NonBlockingWhenFull(t *testing.T) {
 	})
 }
 
-// LIB-N2: a burst of N = 100·(Q+C) messages from several goroutines at once
-// neither crashes nor deadlocks; the admitted count never exceeds Q + C; and
-// every message is either refused or reaches exactly one outcome. Unfinished()
-// is read right after every Notify call: admission is the only step that
-// raises it, so each rise is sampled at once.
+// LIB-N2: a burst far larger than the budget neither crashes nor deadlocks,
+// never holds more than Q + C admitted messages, and accounts for every
+// message: each is refused or reaches exactly one outcome.
+//
+// "held" is the deterministic proof of the Q + C bound under concurrent
+// admissions. The receiver holds every request, so no message can complete
+// during a round: Unfinished() can only rise, and its value after the round is
+// the round's high-water mark. Many goroutines, released together by a
+// barrier, race for the free places; exactly that many calls must succeed and
+// Unfinished() must end at exactly Q + C. An overshoot could not be undone
+// without a completion, so it would show in both. Between rounds the test
+// releases an exact number of held requests and waits for their outcomes, so
+// each round starts from a known count.
+//
+// "completing" adds completions during the burst (N = 100·(Q+C), a receiver
+// that answers after 10 ms). It proves the accounting. Its Unfinished()
+// samples are only a lower bound on the true peak, because a completion can
+// land between an admission and the next sample; the bound itself is proved
+// by "held".
 func TestBurst_BoundedAndAccounted(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		const C, Q, senders = 4, 16, 8
-		const N = 100 * (Q + C)
-		e := newEnv(t, notifier.Config{MaxConcurrency: C, QueueCapacity: Q}, slowReceiver(10*time.Millisecond))
-		var mu sync.Mutex
-		refused, peak := 0, 0
-		var wg sync.WaitGroup
-		for s := range senders {
-			wg.Go(func() {
-				for i := range N / senders {
-					err := e.client.Notify(fmt.Appendf(nil, "s%d-%d", s, i))
-					u := e.client.Unfinished()
-					mu.Lock()
-					peak = max(peak, u)
-					if err != nil {
-						if !errors.Is(err, notifier.ErrQueueFull) {
-							t.Errorf("Notify = %v, want nil or ErrQueueFull", err)
-						}
-						refused++
-					}
-					mu.Unlock()
-					if i%50 == 0 {
-						time.Sleep(time.Millisecond) // let some messages complete mid-burst
-					}
+	t.Run("held", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			const C, Q, senders, callsEach = 4, 16, 32, 50
+			e, h := newHeldEnv(t, notifier.Config{MaxConcurrency: C, QueueCapacity: Q}, 200)
+			completed := 0
+			for round, release := range []int{0, 1, 3, C, 2} { // held requests released before each round
+				for range release {
+					h.release()
 				}
-			})
-		}
-		wg.Wait()
-		e.closeClient(t)
-		if peak > Q+C {
-			t.Errorf("peak Unfinished() = %d, want ≤ Q + C = %d", peak, Q+C)
-		}
-		if got := refused + e.outcomes.Total(); got != N {
-			t.Errorf("refused %d + outcomes %d = %d, want N = %d", refused, e.outcomes.Total(), got, N)
-		}
-		if e.outcomes.Total() == 0 || refused == 0 {
-			t.Errorf("burst admitted %d and refused %d; want both non-zero (the burst must overflow the budget)", e.outcomes.Total(), refused)
-		}
+				synctest.Wait() // the released messages have their outcomes; every place they held is free
+				completed += release
+				if got := e.outcomes.Total(); got != completed {
+					t.Fatalf("round %d: %d outcomes, want %d", round, got, completed)
+				}
+				free := Q + C - e.client.Unfinished()
+				wantFree := Q + C
+				if round > 0 {
+					wantFree = release
+				}
+				if free != wantFree {
+					t.Fatalf("round %d: %d free places before the round, want %d", round, free, wantFree)
+				}
+
+				start := make(chan struct{})
+				var mu sync.Mutex
+				admitted, refused, maxSeen := 0, 0, 0
+				var wg sync.WaitGroup
+				for s := range senders {
+					wg.Go(func() {
+						<-start
+						for i := range callsEach {
+							err := e.client.Notify(fmt.Appendf(nil, "r%d-s%d-%d", round, s, i))
+							u := e.client.Unfinished()
+							mu.Lock()
+							maxSeen = max(maxSeen, u)
+							switch {
+							case err == nil:
+								admitted++
+							case errors.Is(err, notifier.ErrQueueFull):
+								refused++
+							default:
+								t.Errorf("Notify = %v, want nil or ErrQueueFull", err)
+							}
+							mu.Unlock()
+						}
+					})
+				}
+				close(start)
+				wg.Wait()
+				synctest.Wait()
+				if admitted != free || refused != senders*callsEach-free {
+					t.Errorf("round %d: %d admitted, %d refused; want exactly %d admitted (the free places) and %d refused",
+						round, admitted, refused, free, senders*callsEach-free)
+				}
+				if u := e.client.Unfinished(); u != Q+C || maxSeen > Q+C {
+					t.Errorf("round %d: Unfinished() = %d after the round, highest seen %d; want exactly Q + C = %d and never more",
+						round, u, maxSeen, Q+C)
+				}
+				if got := e.outcomes.Total(); got != completed {
+					t.Errorf("round %d: %d outcomes during a held round, want none new (%d)", round, got, completed)
+				}
+			}
+			h.releaseAll()
+			e.closeClient(t)
+			if got, want := e.outcomes.Total(), Q+C+completed; got != want {
+				t.Errorf("%d outcomes in total, want %d (every admitted message exactly once)", got, want)
+			}
+		})
+	})
+	t.Run("completing", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			const C, Q, senders = 4, 16, 8
+			const N = 100 * (Q + C)
+			e := newEnv(t, notifier.Config{MaxConcurrency: C, QueueCapacity: Q}, slowReceiver(10*time.Millisecond))
+			var mu sync.Mutex
+			refused, maxSampled := 0, 0
+			var wg sync.WaitGroup
+			for s := range senders {
+				wg.Go(func() {
+					for i := range N / senders {
+						err := e.client.Notify(fmt.Appendf(nil, "s%d-%d", s, i))
+						u := e.client.Unfinished()
+						mu.Lock()
+						maxSampled = max(maxSampled, u) // a lower bound on the true peak; see the doc comment
+						if err != nil {
+							if !errors.Is(err, notifier.ErrQueueFull) {
+								t.Errorf("Notify = %v, want nil or ErrQueueFull", err)
+							}
+							refused++
+						}
+						mu.Unlock()
+						if i%50 == 0 {
+							time.Sleep(time.Millisecond) // let some messages complete mid-burst
+						}
+					}
+				})
+			}
+			wg.Wait()
+			e.closeClient(t)
+			if maxSampled > Q+C {
+				t.Errorf("sampled Unfinished() = %d, want ≤ Q + C = %d", maxSampled, Q+C)
+			}
+			if got := refused + e.outcomes.Total(); got != N {
+				t.Errorf("refused %d + outcomes %d = %d, want N = %d", refused, e.outcomes.Total(), got, N)
+			}
+			if e.outcomes.Total() == 0 || refused == 0 {
+				t.Errorf("burst admitted %d and refused %d; want both non-zero (the burst must overflow the budget)", e.outcomes.Total(), refused)
+			}
+		})
 	})
 }
 
