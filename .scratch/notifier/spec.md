@@ -1577,7 +1577,7 @@ sequenceDiagram
 - **Goroutine-profile check** (LIB-F6d): `runtime/pprof.Lookup("goroutine").WriteTo(w, 2)`. Exactly C stacks contain `(*Client).worker`, and the handler frame appears only inside those stacks.
 - **Silence capture** (LIB-H4): swap `os.Stdout`/`os.Stderr` for pipes, set `log.SetOutput` to a buffer, set `slog.SetDefault` to a capturing handler, and restore all of them. Assert that `log.Flags()`, `log.Prefix()`, `log.Writer()`, and `slog.Default()` are identical before and after.
   - **Static check:** parse the non-test `.go` files with `go/parser`. Fail on imports of `log` or `log/slog`, on selectors `fmt.Print*`, `fmt.Fprint*`, `os.Stdout`, `os.Stderr`, and on the builtins `print`/`println`.
-- **Child process** (LIB-X1): `TestHandlerPanic` re-executes `os.Args[0] -test.run=^TestHandlerPanic$` with `NOTIFIER_PANIC_CHILD=1`.
+- **Child process** (LIB-X1): `TestHandlerPanic_TerminatesProcess` re-executes `os.Args[0] -test.run=^TestHandlerPanic_TerminatesProcess$` with `NOTIFIER_PANIC_CHILD=1`.
   - The child writes `NOTIFY_RETURNED` to stderr after `Notify` returns nil, then blocks.
   - The handler panics with `"notifier-panic-marker"`.
   - The parent asserts: exit status 2; stderr contains `NOTIFY_RETURNED`, `panic: notifier-panic-marker`, and a `goroutine` trace whose panicking stack includes `(*Client).worker`.
