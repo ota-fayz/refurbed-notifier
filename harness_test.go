@@ -13,7 +13,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"runtime/pprof"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -31,8 +33,10 @@ type memnet struct {
 	dialing           int // DialContext calls in progress
 	peakCombined      int // max of open + dialing
 	addrs             []string
-	refuse            bool       // scripted: dials fail with ECONNREFUSED
-	dialled           []*memConn // client ends, in dial order
+	refuse            bool            // scripted: dials fail with ECONNREFUSED
+	dialGate          <-chan struct{} // scripted: dials wait for it to close
+	gateIgnoresCtx    bool            // the gated wait ignores the dial context
+	dialled           []*memConn      // client ends, in dial order
 	conns             chan net.Conn
 	done              chan struct{}
 	closeOnce         sync.Once
@@ -45,7 +49,7 @@ func newMemnet() *memnet {
 // DialContext is installed as the client's dialContext hook.
 func (m *memnet) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	m.mu.Lock()
-	refuse := m.refuse
+	refuse, gate, ignoreCtx := m.refuse, m.dialGate, m.gateIgnoresCtx
 	m.dialing++
 	m.peakCombined = max(m.peakCombined, m.open+m.dialing)
 	m.mu.Unlock()
@@ -58,14 +62,29 @@ func (m *memnet) DialContext(ctx context.Context, network, addr string) (net.Con
 	if refuse {
 		return failed(&net.OpError{Op: "dial", Net: network, Err: syscall.ECONNREFUSED})
 	}
+	if gate != nil {
+		if ignoreCtx {
+			<-gate
+		} else {
+			select {
+			case <-gate:
+			case <-ctx.Done():
+				return failed(ctx.Err())
+			}
+		}
+	}
 	c, s := net.Pipe()
+	ctxDone := ctx.Done()
+	if gate != nil && ignoreCtx {
+		ctxDone = nil // an uncancellable dialer: it completes whatever its context
+	}
 	select {
 	case m.conns <- s:
 	case <-m.done:
 		c.Close()
 		s.Close()
 		return failed(errors.New("memnet: closed"))
-	case <-ctx.Done():
+	case <-ctxDone:
 		c.Close()
 		s.Close()
 		return failed(ctx.Err())
@@ -87,6 +106,15 @@ func (m *memnet) DialContext(ctx context.Context, network, addr string) (net.Con
 // (0-based) fail without writing a byte (spec §5.3: "a connection's next
 // Write can be made to fail with 0 bytes written").
 func (m *memnet) FailNextWrite(i int) { m.mu.Lock(); m.dialled[i].failNext = true; m.mu.Unlock() }
+
+// GateDials makes every later dial wait until gate is closed, either
+// honouring the dial context or ignoring it throughout (a dialer that cannot
+// be cancelled: it then connects even if its context has ended).
+func (m *memnet) GateDials(gate <-chan struct{}, ignoreCtx bool) {
+	m.mu.Lock()
+	m.dialGate, m.gateIgnoresCtx = gate, ignoreCtx
+	m.mu.Unlock()
+}
 
 // Refuse scripts every later dial to fail as "connection refused".
 func (m *memnet) Refuse(on bool) { m.mu.Lock(); m.refuse = on; m.mu.Unlock() }
@@ -507,4 +535,11 @@ func behaving(b receiverBehaviour) *receiver {
 			w.Header().Set("Connection", "close")
 		}
 	}}
+}
+
+// goroutineStacks returns every goroutine's stack from the goroutine profile.
+func goroutineStacks() []string {
+	var b bytes.Buffer
+	pprof.Lookup("goroutine").WriteTo(&b, 2)
+	return strings.Split(b.String(), "\n\n")
 }

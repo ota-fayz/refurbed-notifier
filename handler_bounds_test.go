@@ -2,13 +2,11 @@ package notifier_test
 
 import (
 	"bufio"
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
-	"runtime/pprof"
 	"slices"
 	"strings"
 	"sync"
@@ -157,10 +155,8 @@ func (h *blockingHandler) stats() (active, peak, calls int) {
 // inside those stacks.
 func checkHandlerStacks(t *testing.T, c int) {
 	t.Helper()
-	var buf bytes.Buffer
-	pprof.Lookup("goroutine").WriteTo(&buf, 2)
 	workers, inHandler, outside := 0, 0, 0
-	for _, g := range strings.Split(buf.String(), "\n\n") {
+	for _, g := range goroutineStacks() {
 		isWorker := strings.Contains(g, "refurbed-notifier.(*Client).worker(")
 		inHandlerFrame := strings.Contains(g, "refurbed-notifier_test.(*blockingHandler).handle(")
 		switch {

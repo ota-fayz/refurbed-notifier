@@ -39,6 +39,7 @@ const (
 	h2RSTRefused                 // RST_STREAM(REFUSED_STREAM) after reading it all
 	h2GoAwayBelow                // GOAWAY with a last-stream-ID below this stream
 	h2CloseConn                  // close the whole connection without an answer
+	h2Hold                       // no answer: the stream stays open
 )
 
 // resendCap bounds the scripted replies: from the (resendCap+1)-th complete
@@ -231,6 +232,7 @@ func (h *h2Receiver) serveConn(c net.Conn) {
 			conn.send(h2Frame{frGoAway, 0, 0, goAwayPayload(stream - 1)}) // this stream was not processed
 		case h2CloseConn:
 			return // the deferred cleanup closes the connection
+		case h2Hold: // nothing is sent; the stream stays open
 		}
 	}
 }
