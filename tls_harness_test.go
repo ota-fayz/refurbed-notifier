@@ -87,3 +87,8 @@ func newEnvHTTPS(t *testing.T, cfg notifier.Config, recv *receiver, srvConfig fu
 	e.recv = recv
 	return e
 }
+
+// streamLimit sets the HTTP/2 server's concurrent-stream limit.
+func streamLimit(n int) func(*http.Server) {
+	return func(s *http.Server) { s.HTTP2 = &http.HTTP2Config{MaxConcurrentStreams: n} }
+}

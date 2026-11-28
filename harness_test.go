@@ -481,3 +481,30 @@ func errorChainTexts(err error) []string {
 	walk(err)
 	return out
 }
+
+// receiverBehaviour is how a test receiver handles a request.
+type receiverBehaviour string
+
+const (
+	fast             receiverBehaviour = "fast"               // answers at once
+	slow             receiverBehaviour = "slow"               // answers after 50 ms
+	hanging          receiverBehaviour = "hanging"            // never answers; the attempt ends at T
+	closePerResponse receiverBehaviour = "close-per-response" // answers, then retires the connection (HTTP/1 closes it; HTTP/2 sends GOAWAY)
+)
+
+// behaving returns a receiver with that behaviour. The receiver records
+// every request it processes (bodies, in arrival order).
+func behaving(b receiverBehaviour) *receiver {
+	if b == slow {
+		return slowReceiver(50 * time.Millisecond)
+	}
+	return &receiver{respond: func(w http.ResponseWriter, r *http.Request) {
+		switch b {
+		case hanging:
+			<-r.Context().Done()
+			panic(http.ErrAbortHandler) // harness rule 5
+		case closePerResponse:
+			w.Header().Set("Connection", "close")
+		}
+	}}
+}

@@ -45,3 +45,102 @@
 
 - [ ] `go vet`, `go test ./...` and `go test -race ./...` pass on Go 1.26 and 1.27.
 - [ ] Runtime code uses the standard library only.
+
+## Comments
+
+**2026-11-28: implemented and verified locally; committed on main, not pushed; CI pending.** Status stays `ready-for-agent` and the boxes stay unchecked until GitHub Actions passes.
+
+**Scope.** Tests only. The admission behaviour came with ticket 03:
+- `reserve` / `handoff` (spec §4.4 steps 1–11);
+- the release only after the handler returns, in `worker`;
+- the registry's C-slot semaphore.
+
+No production code changed in this ticket.
+
+**Tests** (`admission_test.go` unless noted):
+
+| Checkpoint | Criterion | Test |
+| --- | --- | --- |
+| 1 | LIB-Q1 | `TestQueueCapacity_DefaultAndExplicit`: with C workers held, 0 → exactly 1 024 more admitted; 1 → 1; 7 → 7. |
+| 1 | LIB-Q2 | `TestAdmissionBudget_Exact`: exactly Q beyond the C in flight. Then, four times, one release + `synctest.Wait` frees exactly one place. A failure whose handler is still blocked keeps its place, and `Unfinished()` = Q + C until the handlers return. |
+| 1 | LIB-Q3 | `TestAdmissionBudget_CountNotBytes`: Q empty and Q S-byte messages each fill the queue. |
+| 1 | LIB-NIL4 | `TestNil_UsesBudget`: Q nil messages fill it; all C + Q are delivered. |
+| 1 | LIB-N1 | `TestNotify_NonBlockingWhenFull`: 1 000 refusals take 0 fake time. A real-time subtest makes 10⁴ refusals against a never-answering receiver: ≈ 0.8–1.5 ms in total, slowest call ≈ 200 ns (bounds 2 s / 100 ms). |
+| 1 | LIB-N2 | `TestBurst_BoundedAndAccounted`: N = 100·(Q + C) = 2 000 from 8 goroutines. `Unfinished()` is read after every call (admission is the only step that raises it) and stays ≤ Q + C; refused + outcomes = N; both are non-zero. |
+| 2 | LIB-F3a | `TestNotify_AdmissionPrecedence`: the full {oversized, valid} × {open with free places, open with the budget full, draining, finished} table. Draining is also full, so checking the budget before the state is detected. |
+| 2 | LIB-F3 | `TestNotify_ReturnShape`: the signature is checked at compile time; the three sentinels are mutually distinct; one call of each kind; admission errors give no outcome and no handler call. |
+| 2 | LIB-F6a | `TestNotify_QueueFullImmediate`: refusal at fake time 0; the caller then changes its buffer; the receiver sees neither the refused nor the changed content. |
+| 2 | LIB-P3 | `TestMaxMessageSize`: S = 1 000 and the default 65 536; exactly S is delivered; S + 1 → `ErrMessageTooLarge` and is never sent. |
+| 2 | LIB-NIL1 | `TestNil_AdmissionParity`: nil and `[]byte{}` both give the expected result in all four states. |
+| 3 | LIB-P4 | `TestRefusedNotify_ZeroAllocs`: `AllocsPerRun` = 0 for queue full, too large and closed. |
+| 3 | LIB-P4 | `TestRefusalStorm_RetainedWithinBudget`: 32 000 refused 1 MiB calls from 16 goroutines; see below. |
+| 4 | LIB-C1 | `TestConcurrentNotify_Race`: 32 goroutines × 200 calls, with `Close` racing part-way. Only nil / `ErrQueueFull` / `ErrClosed`, and one outcome per admitted message; clean under `-race`. |
+| 4 | LIB-N3 | `TestInFlightBound`: C = 1, 4 and the default 16 (from 0); 50·C messages; peak held at the receiver is exactly C. Negative C is rejected in `TestConfigValidation` (ticket 04). |
+| 4 | LIB-N4 | `TestConnectionBound`, moved to `connbound_test.go`; see below. |
+
+**`TestRefusalStorm_RetainedWithinBudget` details:**
+- It runs in a bubble, so `synctest.Wait` settles the in-flight transfers before each heap reading.
+- The client retains ≈ 4.18–4.31 MB against a budget of (Q + C) × S + 512 KiB = 4.72 MB. The receiver's records of the C bodies it has read are subtracted.
+- The storm alone changes the heap by −66 KB to +31 KB; the bound is < S/4.
+
+**`TestConnectionBound` details:**
+- Variants: HTTP/1, and HTTP/2 with stream limits 1, 2 and 100 (unchanged from ticket 08).
+- Receivers: fast, slow, hanging, and close-per-response (`Connection: close`).
+- C ∈ {1, 2, 4, 16}; N and 4N (25 and 100 per worker; 5 and 20 when hanging). 128 subtests.
+- Peak sockets + dials in progress ≤ C.
+- `RegistryStats` is checked at every quiet point: tokens ≤ C and tokens = connections + dials.
+- With close-per-response, the test also asserts that connections were retired.
+
+**Spec §4.4 review:**
+- Production order matches steps 1–11: zero client, size (no lock), state, budget, `unfinished++` / `inProgress++` under `mu`, copy after the reservation, a send that never blocks, handoff completion.
+- These tests verify: steps 2, 4 and 5 and their order; step 6 exactness; step 8 (allocation only after reservation, and the 0-byte refusal note); step 9 indirectly (bursts never block); "terminal outcome complete after the handler returns".
+- Covered elsewhere: step 1 (zero client, ticket 04 LIB-F6i), and the handoff-completion rule and Notify-racing-Close sequence (ticket 03 in-package tests; the shutdown side is ticket 09).
+
+**Harness changes:**
+- `holdingReceiver` and `newHeldEnv`: on cleanup, also after a `Fatalf`, it releases the receiver and closes the client.
+- `receiverBehaviour` / `behaving` moved to `harness_test.go`; `slow` reuses `slowReceiver`.
+- `streamLimit` moved to `tls_harness_test.go`.
+
+**Verification** (Go 1.26.11 and 1.27.4): all of these pass:
+- gofmt, vet, build;
+- `go test ./...` (≈ 2.2–2.4 s);
+- `-race` × 3 (≈ 36 s);
+- 20 repeated runs (≈ 42 s);
+- LANG-1/2/3.
+
+**Mutation check** (Go 1.26.11, temporary edits, all restored). All 16 were caught, every one by clean failures: no deadlock panic, no timeout, no build failure. The no-op control passed. The number of failing tests or subtests for each:
+
+| # | Mutation | Failing |
+| --- | --- | --- |
+| 1 | budget Q + C + 1 | 22 |
+| 2 | in-flight counted against Q | 25 |
+| 3 | budget one short | 25 |
+| 4 | state checked before size | 3 |
+| 5 | budget checked before state | 4 |
+| 6 | no budget check | 23 |
+| 7 | size limit off by one | 10 |
+| 8 | copy before reserve | 2 |
+| 9 | refused copies retained | 2 |
+| 10 | place freed before the handler returns | 2 |
+| 11 | C + 1 workers | 9 |
+| 12 | default Q 1 000 | 2 |
+| 13 | default C 15 | 2 |
+| 14 | `reserve` without the ledger mutex | 15 race reports under `-race` |
+| 15 | 2C semaphore, HTTP/1 variants | 3 |
+| 16 | budget leaks one place | 15 |
+
+**Review** (standards and spec axes). Fixed:
+- precedence couldn't detect budget-before-state (draining now also full; mutation 5 added);
+- NIL1 compared results only with each other, not with expected values;
+- the P4 bound was loose (now (Q + C) × S + 512 KiB, the receiver's records subtracted);
+- a misleading F6a comment;
+- `Fatalf` while requests or handlers were held (a cleanup now releases and closes, and the allocation check fails fast rather than filling the work channel);
+- glossary terms ("capacity", "payload");
+- a duplicate concurrency gauge (now `receiver.MaxInFlight`);
+- the repeated state list;
+- shared helpers moved into the harness files.
+
+**Limitations:**
+- LIB-N2's peak is a sample after every call, not an in-library high-water mark; it relies on admission being the only increment.
+- The P4 heap bound includes a fixed 512 KiB allowance, measured overhead ≈ 0.1 MB.
+- The N1 real-time bounds are deliberately generous, for CI machines.
