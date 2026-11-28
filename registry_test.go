@@ -337,3 +337,21 @@ func TestRegistry_ShutdownWaitsForAcceptedDialCalls(t *testing.T) {
 		})
 	})
 }
+
+// A base dialer that returns neither a connection nor an error must not get a
+// nil connection tracked (its later Close would panic, D14): the wrapper
+// reports an error and releases the slot, as net/http itself would.
+func TestRegistry_NilConnFromDialerIsAnError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newConnRegistry(1)
+		dial := r.dialContext(func(context.Context, string, string) (net.Conn, error) { return nil, nil })
+		c, err := dial(context.Background(), "tcp", "receiver:80")
+		if c != nil || err == nil {
+			t.Fatalf("dial = (%v, %v), want (nil, error)", c, err)
+		}
+		if conns, dials, tokens := r.stats(); conns+dials+tokens != 0 {
+			t.Errorf("registry = (%d, %d, %d), want (0, 0, 0): the slot must be released", conns, dials, tokens)
+		}
+		r.shutdown(&http.Transport{}) // returns: nothing is tracked or held
+	})
+}

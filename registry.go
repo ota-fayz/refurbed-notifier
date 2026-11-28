@@ -2,6 +2,7 @@ package notifier
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -20,7 +21,10 @@ type dialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 // attemptCtxKey carries the attempt context on the request context (SD20).
 type attemptCtxKey struct{}
 
-var errConnRegistryClosed = fmt.Errorf("notifier: transport shut down: %w", net.ErrClosed)
+var (
+	errConnRegistryClosed = fmt.Errorf("notifier: transport shut down: %w", net.ErrClosed)
+	errNilConn            = errors.New("notifier: dialer returned neither a connection nor an error")
+)
 
 type connRegistry struct {
 	mu            sync.Mutex
@@ -115,6 +119,9 @@ func (r *connRegistry) dialContext(base dialFunc) dialFunc {
 		r.mu.Unlock()
 
 		c, err := base(dctx, network, addr) // outside mu
+		if err == nil && c == nil {
+			err = errNilConn // never track a nil connection (as net/http rejects it)
+		}
 
 		r.mu.Lock()
 		late := r.closing
