@@ -23,3 +23,93 @@
 - [ ] The subprocess harness (§5.4) is reusable by later tickets.
 - [ ] `go vet`, `go test ./...` and `go test -race ./...` pass on Go 1.26 and 1.27.
 - [ ] Runtime code uses the standard library only.
+
+## Comments
+
+**2026-11-28: implemented and verified locally; committed on main, not pushed; CI pending.** Status stays `ready-for-agent` and the boxes stay unchecked until GitHub Actions passes.
+
+**What was built** (the spec §4.1 package layout; tracer-bullet scope). No library file changed.
+
+| Package | Built here | Later ticket |
+| --- | --- | --- |
+| `main` / `run` | §4.9 steps in order: parse, reporter, `notifier.New` with `rep.Handle`, `effectiveSize`, `rep.Start`, run-phase hook, `app.Run`, `rep.Finalize`, exit code | signal registration (16); SIGPIPE sink (17) |
+| `cli` | `--url` (required) and `-i`/`--interval` (default 5 s, > 0); check order flag errors → positional args → `--url` → interval; `ErrHelp`; `UsageError`; minimal usage text; `ContentType = text/plain; charset=utf-8` | the other flags, help, redaction, full usage (15) |
+| `input` | `LineReader.Next` with the D21 splitting rules (one CR before LF dropped; a final line without LF kept with its CR; fresh, exactly sized line storage); EOF; read error with `PartialLineDiscarded`; `Run` (one record per credit; stop) | the size limit S, overlong / invalid UTF-8 records, the capacity-bounded `acc`, the P budget (14) |
+| `schedule` | `FirstBoundaryAfter`, `Scheduler` (Begin / Complete / Stop) per §4.12 | its overrun and coalescing tests (12) |
+| `app` | the event loop: credit, commit, anchored ticks; `runTick` stops at `ErrQueueFull` with the refused line first; defensive too-large and closed branches; one natural `Close` after EOF with nothing pending; `ExitCode(failures)` | signals, grace, `ExitCode`'s signal precedence (16, 17); retention-order and queue-full tests (12) |
+| `report` | `Handle` (classify and count), non-blocking `Offer`, a single writer, spec-format detail lines with escaping, the summary | excerpt and cause bounds tests, suppression accounting, flush deadline, `Stats`, output-failure tests (13) |
+
+**Tests:**
+
+| Criterion | Test |
+| --- | --- |
+| EXE-F1 | `TestImports_PublicAPIOnly` (static), against the §4.1 dependency table: each package imports only its allowed module packages and names only its allowed library identifiers. `app` uses only `ErrQueueFull`/`ErrClosed`/`ErrMessageTooLarge` and never names `*notifier.Client`; `report` uses only the failure types; `cli` uses only `Config`/`Default*`; `input` and `schedule` don't import the library. |
+| EXE-F2 | `TestSubprocess_StdinFileAndPipe`: a redirected file, and an `os.Pipe` that stays open while each line is confirmed read (`COMMITTED n`) across ticks, then EOF. Every line is received once and the exit status is 0. |
+| EXE-F3 | `TestLineReader_Splitting`: all 11 D21 vectors, read whole and through `iotest.OneByteReader`. Also `TestLineReader_FreshLineStorage` and `TestLineReader_ReadError`. |
+| EXE-F4 | `TestLoop_SubmitsOnlyAtTicks` (synctest): lines written at 0.2, 0.7, 1.3, 2.999, 3.0 and 5.5 s with I = 1 s are submitted at exactly 1, 1, 2, 3, 4 and 6 s, one call per line, in input order. |
+| EXE-T1 | `TestLoop_FirstTickAtStartPlusI` (synctest): no `Notify` at I − 1 ms; all lines available at once are submitted at exactly start + I; a later line at start + 2I. Both loop tests assert exactly one `Close` after EOF. |
+| EXE-E1 | `TestSubprocess_NaturalCompletionExit0`: 50 lines from a file; the process exits by itself with status 0; every line is received once; the summary shows `delivered=50` and `drain=completed`. |
+| EXE-X1 | `TestSubprocess_Exit0`: empty input, one line, a final line without LF, blank lines; each exits 0 with a summary. |
+
+**Subprocess harness** (reusable; spec §5.4, AD11 PK6, OQ-6):
+- **Child branch.** `TestMain`'s child branch (`NOTIFY_SUBPROCESS=1`, arguments as JSON in `NOTIFY_ARGS`) sets `subprocessHooks` only there and calls `run` then `os.Exit`, never `m.Run`. It validates fd 3 first; harness errors exit with 125.
+- **Hooks.** They write `READY` and `COMMITTED <n>` to fd 3, which the parent drains continuously, so a child with any number of commits never blocks.
+- **Parent side:**
+  - `startChild` with `fromFile`/`fromPipe`, where `child.stdin` is the pipe's write end;
+  - `awaitHook` and `wait` with timeouts;
+  - the full `ProcessState`, for later signal tests;
+  - `summary()`;
+  - kill-on-cleanup;
+  - proxy variables removed.
+- **Helpers:** a `collector` receiver and `writeInput`.
+
+**Verification** (Go 1.26.11 and 1.27.4): all of these pass:
+- gofmt, vet, build;
+- `go test ./...`: the library ≈ 2.5 s, `cmd/notify` ≈ 0.7–0.8 s;
+- `-race` × 3: `cmd/notify` ≈ 24 s, since the race-built child processes are slower;
+- 20 repeated runs;
+- LANG-1/2/3.
+
+**Mutation check** (Go 1.26.11, temporary edits, all restored). 15 of the 17 real mutations were caught, and the no-op control passed:
+
+| # | Mutation | Caught by |
+| --- | --- | --- |
+| 1 | every trailing CR stripped | Splitting |
+| 2 | final line without LF dropped | Splitting |
+| 3 | lone CR at EOF stripped | Splitting |
+| 3b | line storage shared with the reader | FreshLineStorage, both loop tests, two subprocess tests |
+| 4b | first tick at start + I/2 | both loop tests |
+| 5 | lines submitted on commit, not at a tick | both loop tests |
+| 6 | one line per tick | both loop tests |
+| 7 | no natural close | all three subprocess tests (the child is killed after the wait bound); the in-process loop test then runs until the test timeout, because a loop that never closes keeps arming ticks |
+| 8 | exit code always 0 | TestExitCode |
+| 9 | wrong delivered count | NaturalCompletion |
+| 10 | READY hook not called | the pipe subtest |
+| 11 | `app` names `notifier.Client` | Imports |
+| 12 | `input` imports the library | Imports |
+| 12b | `Close` never called | both loop tests (`Close` count), two subprocess tests |
+
+The two mutations that survive are expected and equivalent here:
+- **First tick at exactly `start`** instead of `start + I`: nothing can be committed at that instant (the reader must hand over each line first), so that tick submits nothing and the next one is still at `start + I`.
+- **Ticks relative to the previous tick** instead of anchored: identical while a tick takes no time. Anchoring under overrun is EXE-T2/T3 in ticket 12.
+
+**Review** (standards and spec axes). Fixed:
+- `NewRecord` aliased the cause string (now a copy);
+- the summary hard-coded `too_large=0` while still exiting 1 for too-large lines (now counted);
+- the harness's fd-3 channel could block a child with many commits (now drained continuously);
+- the harness kept only the exit code (now the full `ProcessState`);
+- pipes leaked if `Start` failed;
+- the static check could panic if `input` or `schedule` imported the library;
+- dead code removed;
+- spec names (`maybeGrantCredit`, `maybeStartNaturalClose`, `effectiveSize`, `committedLines`, not reusing the spec's budget name `committed`);
+- glossary wording;
+- duplicated test code, and usage text built from `DefaultInterval`.
+
+One Spec finding was a misreading: the transport detail line already renders as `delivery failed: no valid response: <cause>`, because the library's `TransportError` text starts with `notifier: no valid response: `.
+
+**Deliberately deferred to their tickets:**
+- `ExitCode`'s signal parameter (16/17);
+- `Finalize` returning `Stats` (13);
+- the `append`-free, capacity-bounded `acc` (14).
+
+**Open spec question, for the owner before ticket 16.** §4.1's dependency table lets `app` use only `ErrQueueFull`, `ErrClosed` and `ErrMessageTooLarge`, but §4.13 `finish` step 3 needs `errors.Is(closeErr, notifier.ErrInterrupted)`. `TestImports_PublicAPIOnly` follows §4.1 for now. Ticket 16 will need §4.1 to list `ErrInterrupted`, and the test to allow it.
