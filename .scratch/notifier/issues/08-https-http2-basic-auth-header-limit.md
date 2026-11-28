@@ -4,7 +4,7 @@
 
 **Blocked by:** 02 (Toolchain spikes S1–S4), 07 (Bounded response-body handling)
 
-**Status:** ready-for-agent
+**Status:** completed
 
 **Spec:** `.scratch/notifier/spec.md` §4.6, §4.8, §5.3, §5.10, §5.11
 
@@ -12,24 +12,24 @@
 
 ## Acceptance criteria
 
-- [ ] **LIB-X2**: **No operational panics** (D14): adversarial receivers (malformed status, reset, oversized headers, endless body, redirect loop) never cause a panic. *Verified by:* Us `TestAdversarialReceivers_NoPanic` (malformed status, reset, endless, trickle, redirect loop, malformed `Location`) + Us `TestOversizedResponseHeaders` (HTTP/1 and HTTP/2 over in-memory TLS: ≈ 128 KiB of headers → cat 2, no panic; ≈ 16 KiB → classified by status) + U `TestClose_NilContext` (before, during, and after shutdown)
+- [x] **LIB-X2**: **No operational panics** (D14): adversarial receivers (malformed status, reset, oversized headers, endless body, redirect loop) never cause a panic. *Verified by:* Us `TestAdversarialReceivers_NoPanic` (malformed status, reset, endless, trickle, redirect loop, malformed `Location`) + Us `TestOversizedResponseHeaders` (HTTP/1 and HTTP/2 over in-memory TLS: ≈ 128 KiB of headers → cat 2, no panic; ≈ 16 KiB → classified by status) + U `TestClose_NilContext` (before, during, and after shutdown)
 
 ## Done when
 
-- [ ] `TestBasicAuthFromUserinfo_HTTPS` passes (library half of EXE-C2).
-- [ ] Revision 3 / OQ-7 HTTP/2 tests (spec §5.11) pass on Go 1.26 and 1.27:
+- [x] `TestBasicAuthFromUserinfo_HTTPS` passes (library half of EXE-C2).
+- [x] Revision 3 / OQ-7 HTTP/2 tests (spec §5.11) pass on Go 1.26 and 1.27:
   - `TestNoReplay_HTTP2ProtocolErrorAfterBody` and `TestNoReplay_HTTP2RefusedStreamAfterBody` (LIB-F6e evidence; the criterion is owned by ticket 06);
   - `TestTransportRetry_OnlyUnconsumedBody`;
   - the `HTTP2` subtest of `TestNil_EmptyBody` (the criterion is owned by ticket 03);
   - `TestHTTP2StreamLimit_UnconfirmedNeverDuplicated`.
 
   None of them asserts HTTP/2-internal error types, or a particular number of refusals.
-- [ ] The OQ-8 HTTP/2 variants of `TestConnectionBound` pass (LIB-N4 evidence; the criterion is owned by ticket 05):
+- [x] The OQ-8 HTTP/2 variants of `TestConnectionBound` pass (LIB-N4 evidence; the criterion is owned by ticket 05):
   - server stream limits 1, 2 and ≥ C; C ∈ {1, 2, 4, 16}; N and 4N messages;
   - peak underlying sockets ≤ C and peak sockets + in-flight reservations ≤ C;
   - 2C is never asserted.
-- [ ] `go vet`, `go test ./...` and `go test -race ./...` pass on Go 1.26 and 1.27.
-- [ ] Runtime code uses the standard library only.
+- [x] `go vet`, `go test ./...` and `go test -race ./...` pass on Go 1.26 and 1.27.
+- [x] Runtime code uses the standard library only.
 
 ## Comments
 
@@ -98,3 +98,16 @@ No production code changed in this ticket.
 - duplicated harness code removed;
 - a dead field removed;
 - `errorChainTexts` moved into the harness.
+
+**2026-11-28: CI green; ticket completed.**
+- Commit `d492a18` ("Test HTTPS, HTTP/2, Basic auth and the header limit (ticket 08)") is on origin/main.
+- GitHub Actions run #8 (attempt 1) for `d492a18`, https://github.com/ota-fayz/refurbed-notifier/actions/runs/46146838096. All four jobs succeeded, with all 15 steps green in each (gofmt, vet, build, test, race, LANG-1/2/3):
+  - ubuntu-latest / Go 1.26.x
+  - ubuntu-latest / Go 1.27.x
+  - macos-latest / Go 1.26.x
+  - macos-latest / Go 1.27.x
+- Checked:
+  - acceptance criterion LIB-X2;
+  - all five Done-when items: the EXE-C2 library half, the revision-3/OQ-7 HTTP/2 tests, the OQ-8 `TestConnectionBound` HTTP/2 variants, vet/test/race on both versions, and standard library only.
+- The local verification and mutation-check results above are unchanged.
+
