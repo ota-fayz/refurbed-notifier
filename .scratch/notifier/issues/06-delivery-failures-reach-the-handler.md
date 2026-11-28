@@ -4,26 +4,26 @@
 
 **Blocked by:** 03 (Library tracer bullet: one message delivered end to end)
 
-**Status:** ready-for-agent
+**Status:** completed
 
 **Spec:** `.scratch/notifier/spec.md` §4.2, §4.5, §4.6, §5.11
 
 ## Acceptance criteria
 
-- [ ] **LIB-F6b**: **Delivery error** (D2, D4): each failed attempt invokes the handler exactly once. *Verified by:* Us `TestDeliveryError_OncePerFailure`
-- [ ] **LIB-F6c**: **Error-stage separation** (D2): admission errors appear only as Notify's return value; delivery errors only through the handler. *Verified by:* Us `TestErrorStageSeparation` (unique payloads; cross-check of the two sets)
-- [ ] **LIB-F6d**: **Bounded handler concurrency** (D2): at most C handler invocations run at once; no goroutine per failure. *Verified by:* Us `TestHandlerConcurrencyBound` (peak ≤ C) + U `TestNoGoroutinePerFailure` (pprof stack check)
-- [ ] **LIB-F6e**: **One application-level attempt** (D3): each admitted message produces exactly one POST. *Verified by:* Us `TestOneAttemptPerAdmission` (500 and reset receivers: requests == admitted == handler calls) + Us `TestHTTP1_ReusedConnPreWriteFailureIsCat2`. The HTTP/2 no-replay tests for this criterion land with ticket 08.
-- [ ] **LIB-F6f**: **Success classification** (D4, AD5): 2xx is delivered; every other status code is category 1 with its exact code. *Verified by:* Us `TestClassification_StatusSample` (200, 201, 204, 299, 301, 302, 307, 308, 400, 404, 429, 500, 503; each 3xx also with a malformed `Location`: still cat 1 with the exact code)
-- [ ] **LIB-F6g**: **No-response classification** (D4, D5): closed port, accept-then-silence and a reset before the response are category 2. *Verified by:* Us `TestClassification_NoValidResponse` (a, b, c)
-- [ ] **LIB-F6h**: **Attempt time limit** (D5): a never-answering receiver fails each attempt at T. *Verified by:* Us `TestAttemptTimeout_FailsAtT` (handler at start + T under fake time)
-- [ ] **LIB-NIL3**: **nil vs empty, failure report** (D25): with a failing receiver, the handler gets a payload of `len == 0` for both. *Verified by:* Us `TestNil_FailureLenZero`
-- [ ] **LIB-C3**: **Duplicate payloads** (D12): identical content submitted twice with one copy failing gives exactly one handler call. *Verified by:* Us `TestDuplicatePayloads`
+- [x] **LIB-F6b**: **Delivery error** (D2, D4): each failed attempt invokes the handler exactly once. *Verified by:* Us `TestDeliveryError_OncePerFailure`
+- [x] **LIB-F6c**: **Error-stage separation** (D2): admission errors appear only as Notify's return value; delivery errors only through the handler. *Verified by:* Us `TestErrorStageSeparation` (unique payloads; cross-check of the two sets)
+- [x] **LIB-F6d**: **Bounded handler concurrency** (D2): at most C handler invocations run at once; no goroutine per failure. *Verified by:* Us `TestHandlerConcurrencyBound` (peak ≤ C) + U `TestNoGoroutinePerFailure` (pprof stack check)
+- [x] **LIB-F6e**: **One application-level attempt** (D3): each admitted message produces exactly one POST. *Verified by:* Us `TestOneAttemptPerAdmission` (500 and reset receivers: requests == admitted == handler calls) + Us `TestHTTP1_ReusedConnPreWriteFailureIsCat2`. The HTTP/2 no-replay tests for this criterion land with ticket 08.
+- [x] **LIB-F6f**: **Success classification** (D4, AD5): 2xx is delivered; every other status code is category 1 with its exact code. *Verified by:* Us `TestClassification_StatusSample` (200, 201, 204, 299, 301, 302, 307, 308, 400, 404, 429, 500, 503; each 3xx also with a malformed `Location`: still cat 1 with the exact code)
+- [x] **LIB-F6g**: **No-response classification** (D4, D5): closed port, accept-then-silence and a reset before the response are category 2. *Verified by:* Us `TestClassification_NoValidResponse` (a, b, c)
+- [x] **LIB-F6h**: **Attempt time limit** (D5): a never-answering receiver fails each attempt at T. *Verified by:* Us `TestAttemptTimeout_FailsAtT` (handler at start + T under fake time)
+- [x] **LIB-NIL3**: **nil vs empty, failure report** (D25): with a failing receiver, the handler gets a payload of `len == 0` for both. *Verified by:* Us `TestNil_FailureLenZero`
+- [x] **LIB-C3**: **Duplicate payloads** (D12): identical content submitted twice with one copy failing gives exactly one handler call. *Verified by:* Us `TestDuplicatePayloads`
 
 ## Done when
 
-- [ ] `go vet`, `go test ./...` and `go test -race ./...` pass on Go 1.26 and 1.27.
-- [ ] Runtime code uses the standard library only.
+- [x] `go vet`, `go test ./...` and `go test -race ./...` pass on Go 1.26 and 1.27.
+- [x] Runtime code uses the standard library only.
 
 ## Comments
 
@@ -89,3 +89,13 @@ The HTTP/2 no-replay tests for LIB-F6e land with ticket 08, as planned.
 - a reset with no response bytes added to LIB-F6g's test;
 - `FailNextWrite` now targets one connection;
 - duplicated and scattered helpers moved into the harness.
+
+**2026-11-28: CI green; ticket completed.**
+- Commit `6065efd` ("Test delivery failures reaching the handler (ticket 06)") is on origin/main.
+- GitHub Actions run #6 for `6065efd`, https://github.com/ota-fayz/refurbed-notifier/actions/runs/46139203071. All four jobs succeeded, with all 15 steps green in each (gofmt, vet, build, test, race, LANG-1/2/3):
+  - ubuntu-latest / Go 1.26.x
+  - ubuntu-latest / Go 1.27.x
+  - macos-latest / Go 1.26.x
+  - macos-latest / Go 1.27.x
+- All nine acceptance criteria are checked: LIB-F6b, F6c, F6d, F6e, F6f, F6g, F6h, NIL3 and C3. Both Done-when items are checked too.
+
