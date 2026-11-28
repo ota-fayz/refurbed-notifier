@@ -6,6 +6,7 @@ package notifier_test
 // script. Everything runs inside a testing/synctest bubble.
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	notifier "github.com/ota-fayz/refurbed-notifier"
 )
@@ -103,9 +105,24 @@ func (memAddr) String() string  { return "localhost:0" }
 
 type memConn struct {
 	net.Conn
-	m        *memnet
-	once     sync.Once
-	failNext bool // guarded by m.mu
+	m          *memnet
+	once       sync.Once
+	failNext   bool // guarded by m.mu
+	resetReads bool // guarded by m.mu
+}
+
+// ResetReads makes every later Read on the i-th dialled client connection
+// fail with ECONNRESET, a non-EOF read error (net.Pipe has no TCP reset).
+func (m *memnet) ResetReads(i int) { m.mu.Lock(); m.dialled[i].resetReads = true; m.mu.Unlock() }
+
+func (c *memConn) Read(p []byte) (int, error) {
+	c.m.mu.Lock()
+	reset := c.resetReads
+	c.m.mu.Unlock()
+	if reset {
+		return 0, &net.OpError{Op: "read", Net: "pipe", Err: syscall.ECONNRESET}
+	}
+	return c.Conn.Read(p)
 }
 
 func (c *memConn) Write(p []byte) (int, error) {
@@ -204,13 +221,37 @@ func (o *outcomes) record(k notifier.Outcome) {
 
 func (o *outcomes) Count(k notifier.Outcome) int { o.mu.Lock(); defer o.mu.Unlock(); return o.n[k] }
 
+// Total is the number of terminal outcomes of every kind.
+func (o *outcomes) Total() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	total := 0
+	for _, n := range o.n {
+		total += n
+	}
+	return total
+}
+
 // failures collects handler calls.
 type failures struct {
 	mu sync.Mutex
 	fs []notifier.Failure
+	at []time.Time // fake time of each handler call
 }
 
-func (f *failures) handle(x notifier.Failure) { f.mu.Lock(); f.fs = append(f.fs, x); f.mu.Unlock() }
+func (f *failures) handle(x notifier.Failure) {
+	f.mu.Lock()
+	f.fs = append(f.fs, x)
+	f.at = append(f.at, time.Now())
+	f.mu.Unlock()
+}
+
+// Times returns when each handler call happened, in call order.
+func (f *failures) Times() []time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.at)
+}
 func (f *failures) All() []notifier.Failure {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -355,4 +396,25 @@ func isCategory2(cause error) bool {
 	var te *notifier.TransportError
 	var se *notifier.HTTPStatusError
 	return errors.As(cause, &te) && !errors.As(cause, &se)
+}
+
+// serveScripted reads one complete request per connection, then runs script
+// to write the response while a goroutine keeps reading (harness rule 4).
+// clientGone is closed once the client closes its end; the connection is
+// closed when script returns. Writes may fail once the client stops reading.
+func serveScripted(t *testing.T, m *memnet, script func(w io.Writer, clientGone <-chan struct{})) {
+	serveRaw(t, m, func(c net.Conn) {
+		defer c.Close()
+		br := bufio.NewReader(c)
+		req, err := http.ReadRequest(br)
+		if err != nil {
+			return
+		}
+		io.Copy(io.Discard, req.Body)
+		clientGone := make(chan struct{})
+		go func() { io.Copy(io.Discard, br); close(clientGone) }()
+		script(c, clientGone)
+		c.Close()
+		<-clientGone // like writeThenClose: the reader never outlives the script
+	})
 }
