@@ -4,25 +4,25 @@
 
 **Blocked by:** 06 (Delivery failures reach the handler)
 
-**Status:** ready-for-agent
+**Status:** completed
 
 **Spec:** `.scratch/notifier/spec.md` §4.6, §4.8, §5.10
 
 ## Acceptance criteria
 
-- [ ] **LIB-B1**: **Complete bodies** (AD5 H5): empty and complete small bodies are classified by status. *Verified by:* Us `TestResponseBody_CompleteSmallAndEmpty`
-- [ ] **LIB-B2**: **Body exactly L** (AD5 H5): classified by status. *Verified by:* Us `TestResponseBody_ExactlyL`
-- [ ] **LIB-B3**: **Body larger than L** (AD5 H5): classified by status; no more than L bytes are read; reaching L completes the drain. *Verified by:* U `TestDrain_ReadsAtMostL` (counting reader) + U `TestDrain_ErrorAtLimitCompletesDrain` (§5.10) + Us `TestResponseBody_LargerThanL`
-- [ ] **LIB-B4**: **Read failure before L** (AD5 H5): a reset or truncation before EOF or L is category 2, for 2xx and non-2xx. *Verified by:* Us `TestResponseBody_ReadFailureIsCat2` (Content-Length mismatch, chunked truncation, reset) + U `TestDrain_ErrorBeforeLimitIsCat2` (§5.10)
-- [ ] **LIB-B5**: **Timeout during body read** (D5, AD5 H4): headers then a stall gives exactly one category-2 failure at T. *Verified by:* Us `TestResponseBody_StallTimesOut`
-- [ ] **LIB-B6**: **Redirect body closed** (D4, AD5 H3): a 3xx body is closed, `Location` is not requested, nothing leaks. *Verified by:* Us `TestRedirect_BodyClosedNoLeak` (dial count; bubble exits)
-- [ ] **LIB-B7**: **Slow trickle and endless body** (AD5 H5): a slow-trickling body ends within about T (the attempt timeout); an endless body ends after L bytes (the drain limit). No panic, bounded memory, one outcome each. *Verified by:* Us `TestResponseBody_TrickleAndEndless`
-- [ ] **LIB-B8**: **No body retention** (AD5 H5, H6): body bytes never appear in any failure or error value; the whole drain scratch is cleared. *Verified by:* Us `TestNoBodyRetention` (canary string absent from `Error()`, `%+v`, `Failure`) + Us `TestAttempt_ClearsEntireDrainScratch` (§5.10)
+- [x] **LIB-B1**: **Complete bodies** (AD5 H5): empty and complete small bodies are classified by status. *Verified by:* Us `TestResponseBody_CompleteSmallAndEmpty`
+- [x] **LIB-B2**: **Body exactly L** (AD5 H5): classified by status. *Verified by:* Us `TestResponseBody_ExactlyL`
+- [x] **LIB-B3**: **Body larger than L** (AD5 H5): classified by status; no more than L bytes are read; reaching L completes the drain. *Verified by:* U `TestDrain_ReadsAtMostL` (counting reader) + U `TestDrain_ErrorAtLimitCompletesDrain` (§5.10) + Us `TestResponseBody_LargerThanL`
+- [x] **LIB-B4**: **Read failure before L** (AD5 H5): a reset or truncation before EOF or L is category 2, for 2xx and non-2xx. *Verified by:* Us `TestResponseBody_ReadFailureIsCat2` (Content-Length mismatch, chunked truncation, reset) + U `TestDrain_ErrorBeforeLimitIsCat2` (§5.10)
+- [x] **LIB-B5**: **Timeout during body read** (D5, AD5 H4): headers then a stall gives exactly one category-2 failure at T. *Verified by:* Us `TestResponseBody_StallTimesOut`
+- [x] **LIB-B6**: **Redirect body closed** (D4, AD5 H3): a 3xx body is closed, `Location` is not requested, nothing leaks. *Verified by:* Us `TestRedirect_BodyClosedNoLeak` (dial count; bubble exits)
+- [x] **LIB-B7**: **Slow trickle and endless body** (AD5 H5): a slow-trickling body ends within about T (the attempt timeout); an endless body ends after L bytes (the drain limit). No panic, bounded memory, one outcome each. *Verified by:* Us `TestResponseBody_TrickleAndEndless`
+- [x] **LIB-B8**: **No body retention** (AD5 H5, H6): body bytes never appear in any failure or error value; the whole drain scratch is cleared. *Verified by:* Us `TestNoBodyRetention` (canary string absent from `Error()`, `%+v`, `Failure`) + Us `TestAttempt_ClearsEntireDrainScratch` (§5.10)
 
 ## Done when
 
-- [ ] `go vet`, `go test ./...` and `go test -race ./...` pass on Go 1.26 and 1.27.
-- [ ] Runtime code uses the standard library only.
+- [x] `go vet`, `go test ./...` and `go test -race ./...` pass on Go 1.26 and 1.27.
+- [x] Runtime code uses the standard library only.
 
 ## Comments
 
@@ -102,3 +102,14 @@ Details on the less obvious tests:
 - the decimal `[]byte` canary search added;
 - the redirect test split into two subtests, with a request-count check;
 - redundant assertions removed.
+
+**2026-11-28: CI green; ticket completed.**
+- Commit `ca995af` ("Test bounded response-body handling (ticket 07)") is on origin/main.
+- GitHub Actions run #7 for `ca995af`, https://github.com/ota-fayz/refurbed-notifier/actions/runs/46141980029. All four jobs succeeded, with all 15 steps green in each (gofmt, vet, build, test, race, LANG-1/2/3):
+  - ubuntu-latest / Go 1.26.x
+  - ubuntu-latest / Go 1.27.x
+  - macos-latest / Go 1.26.x
+  - macos-latest / Go 1.27.x
+- All eight acceptance criteria (LIB-B1 to LIB-B8) and both Done-when items are checked.
+- The local verification and mutation-check results above are unchanged.
+
