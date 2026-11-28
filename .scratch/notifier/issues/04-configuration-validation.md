@@ -4,21 +4,21 @@
 
 **Blocked by:** 03 (Library tracer bullet: one message delivered end to end)
 
-**Status:** ready-for-agent
+**Status:** completed
 
 **Spec:** `.scratch/notifier/spec.md` §4.2, §4.3
 
 ## Acceptance criteria
 
-- [ ] **LIB-H1**: **Handler required** (D13): a missing or nil handler fails construction with an explicit configuration error. *Verified by:* U `TestConfig_HandlerRequired` (nil client returned)
-- [ ] **LIB-H3**: **No leaked resources on invalid construction** (D13, D14): every invalid configuration leaves no goroutines, connections or other resources. *Verified by:* Us `TestConfig_InvalidLeavesNothing` (every invalid row inside a bubble; zero dials)
-- [ ] **LIB-F6i**: **Timeout configuration** (D5): zero selects the default; a negative value is rejected at construction. *Verified by:* Us `TestConfig_RequestTimeoutRule`
+- [x] **LIB-H1**: **Handler required** (D13): a missing or nil handler fails construction with an explicit configuration error. *Verified by:* U `TestConfig_HandlerRequired` (nil client returned)
+- [x] **LIB-H3**: **No leaked resources on invalid construction** (D13, D14): every invalid configuration leaves no goroutines, connections or other resources. *Verified by:* Us `TestConfig_InvalidLeavesNothing` (every invalid row inside a bubble; zero dials)
+- [x] **LIB-F6i**: **Timeout configuration** (D5): zero selects the default; a negative value is rejected at construction. *Verified by:* Us `TestConfig_RequestTimeoutRule`
 
 ## Done when
 
-- [ ] Every row of the §4.3 validation table has a test, including the maximums and the product cap.
-- [ ] `go vet`, `go test ./...` and `go test -race ./...` pass on Go 1.26 and 1.27.
-- [ ] Runtime code uses the standard library only.
+- [x] Every row of the §4.3 validation table has a test, including the maximums and the product cap.
+- [x] `go vet`, `go test ./...` and `go test -race ./...` pass on Go 1.26 and 1.27.
+- [x] Runtime code uses the standard library only.
 
 ## Comments
 
@@ -80,3 +80,13 @@ No production code changed in this ticket.
 - valid rows run inside bubbles;
 - explicit credential and query rows were added;
 - the row order and a muddled comment were corrected.
+
+**2026-11-28: CI green; ticket completed.**
+- Commit `fdad260` ("Test configuration validation (ticket 04)") is on origin/main.
+- GitHub Actions run #4 for `fdad260`, https://github.com/ota-fayz/refurbed-notifier/actions/runs/46137754270. All four jobs succeeded, with all 15 steps green in each (gofmt, vet, build, test, race, LANG-1/2/3):
+  - ubuntu-latest / Go 1.26.x
+  - ubuntu-latest / Go 1.27.x
+  - macos-latest / Go 1.26.x
+  - macos-latest / Go 1.27.x
+- All three acceptance criteria (LIB-H1, LIB-H3, LIB-F6i) and all three Done-when items are checked.
+
