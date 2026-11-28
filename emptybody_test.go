@@ -90,7 +90,24 @@ func TestNil_EmptyBody(t *testing.T) {
 			})
 		}
 	})
-	// The HTTP2 subtest lands with ticket 08's in-memory TLS harness.
+	t.Run("HTTP2", func(t *testing.T) {
+		for name, msg := range map[string][]byte{"nil": nil, "empty": {}} {
+			t.Run(name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					e := newEnvHTTPS(t, notifier.Config{}, &receiver{}, nil)
+					mustNotify(t, e.client, msg)
+					e.closeClient(t)
+					r := onlyRequest(t, e)
+					if r.Proto != "HTTP/2.0" || r.Method != "POST" || len(r.Body) != 0 {
+						t.Errorf("got %s %s with %d body bytes, want an HTTP/2.0 POST with zero bytes", r.Proto, r.Method, len(r.Body))
+					}
+					if d, fs := e.outcomes.Count(notifier.OutcomeDelivered), e.failed.All(); d != 1 || len(fs) != 0 {
+						t.Errorf("delivered = %d, failures = %v; want one delivered outcome and no handler call", d, fs)
+					}
+				})
+			})
+		}
+	})
 }
 
 // The one-shot body (F2, SD19): never NoBody, never replayable.

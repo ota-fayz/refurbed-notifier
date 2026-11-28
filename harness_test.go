@@ -28,6 +28,8 @@ const testURL = "http://localhost/notify"
 type memnet struct {
 	mu                sync.Mutex
 	open, peak, total int
+	dialing           int // DialContext calls in progress
+	peakCombined      int // max of open + dialing
 	addrs             []string
 	refuse            bool       // scripted: dials fail with ECONNREFUSED
 	dialled           []*memConn // client ends, in dial order
@@ -44,9 +46,17 @@ func newMemnet() *memnet {
 func (m *memnet) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	m.mu.Lock()
 	refuse := m.refuse
+	m.dialing++
+	m.peakCombined = max(m.peakCombined, m.open+m.dialing)
 	m.mu.Unlock()
+	failed := func(err error) (net.Conn, error) {
+		m.mu.Lock()
+		m.dialing--
+		m.mu.Unlock()
+		return nil, err
+	}
 	if refuse {
-		return nil, &net.OpError{Op: "dial", Net: network, Err: syscall.ECONNREFUSED}
+		return failed(&net.OpError{Op: "dial", Net: network, Err: syscall.ECONNREFUSED})
 	}
 	c, s := net.Pipe()
 	select {
@@ -54,16 +64,18 @@ func (m *memnet) DialContext(ctx context.Context, network, addr string) (net.Con
 	case <-m.done:
 		c.Close()
 		s.Close()
-		return nil, errors.New("memnet: closed")
+		return failed(errors.New("memnet: closed"))
 	case <-ctx.Done():
 		c.Close()
 		s.Close()
-		return nil, ctx.Err()
+		return failed(ctx.Err())
 	}
 	m.mu.Lock()
+	m.dialing-- // the dial becomes an open socket in one step
 	m.open++
 	m.total++
 	m.peak = max(m.peak, m.open)
+	m.peakCombined = max(m.peakCombined, m.open+m.dialing)
 	m.addrs = append(m.addrs, addr)
 	mc := &memConn{Conn: c, m: m}
 	m.dialled = append(m.dialled, mc)
@@ -79,7 +91,15 @@ func (m *memnet) FailNextWrite(i int) { m.mu.Lock(); m.dialled[i].failNext = tru
 // Refuse scripts every later dial to fail as "connection refused".
 func (m *memnet) Refuse(on bool) { m.mu.Lock(); m.refuse = on; m.mu.Unlock() }
 
-func (m *memnet) Open() int  { m.mu.Lock(); defer m.mu.Unlock(); return m.open }
+func (m *memnet) Open() int { m.mu.Lock(); defer m.mu.Unlock(); return m.open }
+
+// Peaks returns the highest number of open connections, and the highest
+// number of open connections plus dials in progress, seen so far.
+func (m *memnet) Peaks() (open, combined int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.peak, m.peakCombined
+}
 func (m *memnet) Total() int { m.mu.Lock(); defer m.mu.Unlock(); return m.total }
 func (m *memnet) Addrs() []string {
 	m.mu.Lock()
@@ -148,6 +168,7 @@ func (c *memConn) Close() error {
 // recorded is one request as the receiver saw it.
 type recorded struct {
 	Method, RequestURI, Host string
+	Proto                    string // "HTTP/1.1" or "HTTP/2.0"
 	Header                   http.Header
 	Body                     []byte
 }
@@ -166,7 +187,7 @@ func (rv *receiver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)                // harness rule 2: consume the body first
 	r.Body = io.NopCloser(bytes.NewReader(body)) // respond may read it again
 	rv.mu.Lock()
-	rv.reqs = append(rv.reqs, recorded{r.Method, r.RequestURI, r.Host, r.Header.Clone(), body})
+	rv.reqs = append(rv.reqs, recorded{r.Method, r.RequestURI, r.Host, r.Proto, r.Header.Clone(), body})
 	rv.inFlight++
 	rv.maxInFlight = max(rv.maxInFlight, rv.inFlight)
 	respond := rv.respond
@@ -192,9 +213,21 @@ func (rv *receiver) MaxInFlight() int { rv.mu.Lock(); defer rv.mu.Unlock(); retu
 // serve runs h on m until the test ends.
 func serve(t *testing.T, m *memnet, h http.Handler) {
 	t.Helper()
-	srv := &http.Server{Handler: h}
+	runServer(t, m, &http.Server{Handler: h}, false)
+}
+
+// runServer serves srv on m (over TLS when tlsOn; srv.TLSConfig must then be
+// complete) until the test ends.
+func runServer(t *testing.T, m *memnet, srv *http.Server, tlsOn bool) {
+	t.Helper()
 	errc := make(chan error, 1)
-	go func() { errc <- srv.Serve(m) }()
+	go func() {
+		if tlsOn {
+			errc <- srv.ServeTLS(m, "", "")
+			return
+		}
+		errc <- srv.Serve(m)
+	}()
 	t.Cleanup(func() {
 		srv.Close()
 		m.Close()
@@ -279,15 +312,23 @@ func newEnv(t *testing.T, cfg notifier.Config, recv *receiver) *env {
 // newEnvWith is newEnv with any receiver: serveFn starts it on the memnet.
 func newEnvWith(t *testing.T, cfg notifier.Config, serveFn func(*memnet)) *env {
 	t.Helper()
-	e := &env{net: newMemnet(), outcomes: &outcomes{}, failed: &failures{}}
-	serveFn(e.net)
 	if cfg.URL == "" {
 		cfg.URL = testURL
 	}
+	return buildEnv(t, cfg, notifier.Hooks{}, serveFn)
+}
+
+// buildEnv wires a client to a new memnet served by serveFn. hooks may set
+// TLSClientConfig; DialContext and OnOutcome are always the env's own.
+func buildEnv(t *testing.T, cfg notifier.Config, hooks notifier.Hooks, serveFn func(*memnet)) *env {
+	t.Helper()
+	e := &env{net: newMemnet(), outcomes: &outcomes{}, failed: &failures{}}
+	serveFn(e.net)
 	if cfg.ErrorHandler == nil {
 		cfg.ErrorHandler = e.failed.handle
 	}
-	c, err := notifier.NewWithHooks(cfg, notifier.Hooks{DialContext: e.net.DialContext, OnOutcome: e.outcomes.record})
+	hooks.DialContext, hooks.OnOutcome = e.net.DialContext, e.outcomes.record
+	c, err := notifier.NewWithHooks(cfg, hooks)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -417,4 +458,26 @@ func serveScripted(t *testing.T, m *memnet, script func(w io.Writer, clientGone 
 		c.Close()
 		<-clientGone // like writeThenClose: the reader never outlives the script
 	})
+}
+
+// errorChainTexts returns Error() of err and of everything it wraps.
+func errorChainTexts(err error) []string {
+	var out []string
+	var walk func(error)
+	walk = func(e error) {
+		if e == nil {
+			return
+		}
+		out = append(out, e.Error())
+		switch u := e.(type) {
+		case interface{ Unwrap() []error }:
+			for _, x := range u.Unwrap() {
+				walk(x)
+			}
+		case interface{ Unwrap() error }:
+			walk(u.Unwrap())
+		}
+	}
+	walk(err)
+	return out
 }

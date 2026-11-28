@@ -124,28 +124,6 @@ func TestNoBodyRetention(t *testing.T) {
 	})
 }
 
-// errorChainTexts returns Error() of err and of everything it wraps.
-func errorChainTexts(err error) []string {
-	var out []string
-	var walk func(error)
-	walk = func(e error) {
-		if e == nil {
-			return
-		}
-		out = append(out, e.Error())
-		switch u := e.(type) {
-		case interface{ Unwrap() []error }:
-			for _, x := range u.Unwrap() {
-				walk(x)
-			}
-		case interface{ Unwrap() error }:
-			walk(u.Unwrap())
-		}
-	}
-	walk(err)
-	return out
-}
-
 // LIB-B8, SD4 (§5.10): after an attempt, every byte of the worker's drain
 // scratch is zero, including the part a short body never reached. A prefix
 // clear sized by the drained count fails both cases.
