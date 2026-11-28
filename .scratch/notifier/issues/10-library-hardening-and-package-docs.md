@@ -4,20 +4,20 @@
 
 **Blocked by:** 04 (Configuration validation), 08 (HTTPS, HTTP/2, Basic auth and the header limit), 09 (Shutdown under deadlines)
 
-**Status:** ready-for-agent
+**Status:** completed
 
 **Spec:** `.scratch/notifier/spec.md` §4.2, §4.15, §5.3
 
 ## Acceptance criteria
 
-- [ ] **LIB-F1**: The library is importable and usable by a program other than the bundled executable, with no dependency on it. *Verified by:* `ExampleNew` in external `notifier_test` (public API only) · CI LANG-1
-- [ ] **LIB-H4**: **Notifier-owned code is silent** (D13, D29): no output and no change to the global logger in any scenario. *Verified by:* Us `TestSilence_Capture` + St `TestSilence_Static` + U `TestSilence_GlobalLoggerUnchanged`
-- [ ] **LIB-X1**: **Handler panic is not swallowed** (D14): a panicking handler terminates the process with Go's panic output. *Verified by:* S `TestHandlerPanic_TerminatesProcess` (§5.3)
+- [x] **LIB-F1**: The library is importable and usable by a program other than the bundled executable, with no dependency on it. *Verified by:* `ExampleNew` in external `notifier_test` (public API only) · CI LANG-1
+- [x] **LIB-H4**: **Notifier-owned code is silent** (D13, D29): no output and no change to the global logger in any scenario. *Verified by:* Us `TestSilence_Capture` + St `TestSilence_Static` + U `TestSilence_GlobalLoggerUnchanged`
+- [x] **LIB-X1**: **Handler panic is not swallowed** (D14): a panicking handler terminates the process with Go's panic output. *Verified by:* S `TestHandlerPanic_TerminatesProcess` (§5.3)
 
 ## Done when
 
-- [ ] `go vet`, `go test ./...` and `go test -race ./...` pass on Go 1.26 and 1.27.
-- [ ] Runtime code uses the standard library only.
+- [x] `go vet`, `go test ./...` and `go test -race ./...` pass on Go 1.26 and 1.27.
+- [x] Runtime code uses the standard library only.
 
 ## Comments
 
@@ -76,7 +76,7 @@ The test receivers use their own discarding error log, so only notifier-owned ou
 - The child writes `NOTIFY_RETURNED` after `Notify` returns nil, then blocks; its handler panics with `notifier-panic-marker`.
 - The parent asserts exit status 2, `NOTIFY_RETURNED`, `panic: notifier-panic-marker`, a goroutine trace including `(*Client).worker(`, and no "recovered".
 
-Spec §5.3 names this test `TestHandlerPanic` with `-test.run=^TestHandlerPanic$`, while §6 and this ticket name it `TestHandlerPanic_TerminatesProcess`. The code follows §6 and the ticket; §5.3 is left as approved, for the owner to correct.
+Spec §5.3 now names this test `TestHandlerPanic_TerminatesProcess`, with `-test.run=^TestHandlerPanic_TerminatesProcess$`. That matches §6, this ticket and the code. It originally said `TestHandlerPanic`; the discrepancy was resolved by commit `195d96d` (documentation only).
 
 **Harness:**
 - `newEnvHTTP`: newEnv with HTTP/1 server options;
@@ -118,3 +118,19 @@ Spec §5.3 names this test `TestHandlerPanic` with `-test.run=^TestHandlerPanic$
 - duplicated re-exec code;
 - names shadowing the harness `receiver` type;
 - a spec ID in user-facing example docs.
+
+**2026-11-28: CI green; ticket completed.**
+- Commits on origin/main:
+  - `69c0336`, "Document the package and prove silence and panic behaviour (ticket 10)";
+  - `195d96d`, "Spec 5.3: name the panic test TestHandlerPanic_TerminatesProcess" (documentation only; it resolves the §5.3 naming discrepancy above).
+- Both were pushed together, so the CI run for the head commit covers both: GitHub Actions run #13 (attempt 1) for `195d96d`, https://github.com/ota-fayz/refurbed-notifier/actions/runs/46179671864.
+- All four jobs succeeded, with all 15 steps green in each (gofmt, vet, build, test, race, LANG-1/2/3):
+  - ubuntu-latest / Go 1.26.x
+  - ubuntu-latest / Go 1.27.x
+  - macos-latest / Go 1.26.x
+  - macos-latest / Go 1.27.x
+- Checked, 5 boxes in all:
+  - all 3 acceptance criteria: LIB-F1, LIB-H4, LIB-X1;
+  - both Done-when items.
+- The local verification and the mutation results above are unchanged.
+
