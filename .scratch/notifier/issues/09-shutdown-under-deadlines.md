@@ -11,7 +11,7 @@ So no connection remains when `Close` returns, on HTTP/1, TLS, HTTP/2 and proxy 
 
 **Blocked by:** 05 (Admission budget and refusals), 06 (Delivery failures reach the handler), 08 (HTTPS, HTTP/2, Basic auth and the header limit)
 
-**Status:** ready-for-agent
+**Status:** completed
 
 **Spec:** `.scratch/notifier/spec.md` §4.4, §4.6 ("Connection registry"), §4.7, §4.8, §5.10, §5.11
 
@@ -19,21 +19,21 @@ So no connection remains when `Close` returns, on HTTP/1, TLS, HTTP/2 and proxy 
 
 ## Acceptance criteria
 
-- [ ] **LIB-L1**: **Closed-client admission** (D6): after Close has started, every Notify returns the closed error immediately. *Verified by:* Us `TestClose_RefusesImmediately` (during drain and after)
-- [ ] **LIB-L3**: **Interrupted drain** (D6): when the context expires, in-flight attempts are interrupted and queued messages are not attempted. *Verified by:* Us `TestClose_InterruptedDrain`
-- [ ] **LIB-L4**: **Outcome invariant** (D6): delivered + delivery failed + not attempted equals admitted, for every mix and timing. *Verified by:* Us `TestOutcomeInvariant_Randomized` (seeded mixes; `onOutcome`)
-- [ ] **LIB-L5**: **Handler delays shutdown** (D6): a blocking handler delays Close past an expired context. *Verified by:* Us `TestClose_WaitsForBlockingHandler`
-- [ ] **LIB-L6**: **Escalation** (D7): a second concurrent Close with a short deadline interrupts a drain started by a long one. *Verified by:* Us `TestClose_Escalation`
-- [ ] **LIB-L7**: **Order-independence** (D7): with deadlines `d1 < d2`, the drain is interrupted at about `d1` whichever call came first. *Verified by:* Us `TestClose_OrderIndependentDeadlines` (both call orders) + Us `TestClose_InterruptsDuringPendingHandoff` (§5.10)
-- [ ] **LIB-L8**: **No handler after close** (D7): no handler starts or is still running after any `Close(ctx)` with a non-nil context returns. `Close(nil)` returns an ordinary error immediately, without joining shutdown, and gives no such guarantee. *Verified by:* Us `TestClose_NoHandlerAfterReturn` (non-nil contexts only; atomic flag set on each return; the handler asserts it is unset)
-- [ ] **LIB-L9**: **Repeated close** (D7): after shutdown, Close returns the same result immediately with no other effect. *Verified by:* Us `TestClose_Repeated`
-- [ ] **LIB-C2**: **Notify racing with close** (D12): nil returns equal the total of terminal outcomes. *Verified by:* Ur+Us `TestNotifyRacingClose` (nil returns == `onOutcome` total) + Us `TestClose_InterruptsDuringPendingHandoff` (the pending admission still gets exactly one outcome)
-- [ ] **LIB-T1**: **No pooled connection after close** (AD5 H7): after a valid, completed shutdown (a `Close(ctx)` with a non-nil context has returned), every dialled connection is closed, allowing a bounded wait for the transport's asynchronous body cleanup. Not applicable to `Close(nil)`, which does not shut down. *Verified by:* Us `TestClose_NoPooledConnections` (HTTP/1, TLS, HTTP/2 × idle, interrupted, timed-out, post-close drain; open connections == 0 and registry empty **when `Close` returns**; wait bound 0; CI on 1.26 and 1.27) + Us `TestClose_InterruptedHTTP2ClosesConnection` + S/Us `TestClose_ProxyPaths` + Us `TestClose_RegistryEmptyBeforeReturn` + the registry tests `TestRegistry_ShutdownRacesDialInProgress`, `TestRegistry_DialReturnsAfterClosing`, `TestRegistry_ShutdownWakesSlotWaiters`, U+St `TestRegistry_NoGoroutineAdded` + Us `TestRetiredConnection_SlotLifetime` (normal and interrupted shutdown; no request past its attempt deadline; no slot released before its underlying `Close`; `RegistryStats() == (0, 0, 0)` when `Close` returns)
+- [x] **LIB-L1**: **Closed-client admission** (D6): after Close has started, every Notify returns the closed error immediately. *Verified by:* Us `TestClose_RefusesImmediately` (during drain and after)
+- [x] **LIB-L3**: **Interrupted drain** (D6): when the context expires, in-flight attempts are interrupted and queued messages are not attempted. *Verified by:* Us `TestClose_InterruptedDrain`
+- [x] **LIB-L4**: **Outcome invariant** (D6): delivered + delivery failed + not attempted equals admitted, for every mix and timing. *Verified by:* Us `TestOutcomeInvariant_Randomized` (seeded mixes; `onOutcome`)
+- [x] **LIB-L5**: **Handler delays shutdown** (D6): a blocking handler delays Close past an expired context. *Verified by:* Us `TestClose_WaitsForBlockingHandler`
+- [x] **LIB-L6**: **Escalation** (D7): a second concurrent Close with a short deadline interrupts a drain started by a long one. *Verified by:* Us `TestClose_Escalation`
+- [x] **LIB-L7**: **Order-independence** (D7): with deadlines `d1 < d2`, the drain is interrupted at about `d1` whichever call came first. *Verified by:* Us `TestClose_OrderIndependentDeadlines` (both call orders) + Us `TestClose_InterruptsDuringPendingHandoff` (§5.10)
+- [x] **LIB-L8**: **No handler after close** (D7): no handler starts or is still running after any `Close(ctx)` with a non-nil context returns. `Close(nil)` returns an ordinary error immediately, without joining shutdown, and gives no such guarantee. *Verified by:* Us `TestClose_NoHandlerAfterReturn` (non-nil contexts only; atomic flag set on each return; the handler asserts it is unset)
+- [x] **LIB-L9**: **Repeated close** (D7): after shutdown, Close returns the same result immediately with no other effect. *Verified by:* Us `TestClose_Repeated`
+- [x] **LIB-C2**: **Notify racing with close** (D12): nil returns equal the total of terminal outcomes. *Verified by:* Ur+Us `TestNotifyRacingClose` (nil returns == `onOutcome` total) + Us `TestClose_InterruptsDuringPendingHandoff` (the pending admission still gets exactly one outcome)
+- [x] **LIB-T1**: **No pooled connection after close** (AD5 H7): after a valid, completed shutdown (a `Close(ctx)` with a non-nil context has returned), every dialled connection is closed, allowing a bounded wait for the transport's asynchronous body cleanup. Not applicable to `Close(nil)`, which does not shut down. *Verified by:* Us `TestClose_NoPooledConnections` (HTTP/1, TLS, HTTP/2 × idle, interrupted, timed-out, post-close drain; open connections == 0 and registry empty **when `Close` returns**; wait bound 0; CI on 1.26 and 1.27) + Us `TestClose_InterruptedHTTP2ClosesConnection` + S/Us `TestClose_ProxyPaths` + Us `TestClose_RegistryEmptyBeforeReturn` + the registry tests `TestRegistry_ShutdownRacesDialInProgress`, `TestRegistry_DialReturnsAfterClosing`, `TestRegistry_ShutdownWakesSlotWaiters`, U+St `TestRegistry_NoGoroutineAdded` + Us `TestRetiredConnection_SlotLifetime` (normal and interrupted shutdown; no request past its attempt deadline; no slot released before its underlying `Close`; `RegistryStats() == (0, 0, 0)` when `Close` returns)
 
 ## Done when
 
-- [ ] `go vet`, `go test ./...` and `go test -race ./...` pass on Go 1.26 and 1.27.
-- [ ] Runtime code uses the standard library only.
+- [x] `go vet`, `go test ./...` and `go test -race ./...` pass on Go 1.26 and 1.27.
+- [x] Runtime code uses the standard library only.
 
 ## Comments
 
@@ -161,3 +161,19 @@ Step 4 is therefore defensive and has no observable effect. Both reviews agreed.
 **Flaky tests found and fixed while stressing:**
 - the racing test could finish before `Close` started (each sender now runs until it has seen `ErrClosed`);
 - the goroutine test could end with an interrupted slow receiver handler still asleep (fake time now settles it).
+
+**2026-11-28: CI green; ticket completed.**
+- Commit `2b04f0a` ("Test shutdown under deadlines and connection closure (ticket 09)") is on origin/main.
+- GitHub Actions run #11 (attempt 1) for `2b04f0a`, https://github.com/ota-fayz/refurbed-notifier/actions/runs/46174435452. All four jobs succeeded, with all 15 steps green in each (gofmt, vet, build, test, race, LANG-1/2/3):
+  - ubuntu-latest / Go 1.26.x
+  - ubuntu-latest / Go 1.27.x
+  - macos-latest / Go 1.26.x
+  - macos-latest / Go 1.27.x
+- Checked, 12 boxes in all:
+  - all 10 acceptance criteria: LIB-L1, L3, L4, L5, L6, L7, L8, L9, C2, T1;
+  - both Done-when items.
+- Unchanged:
+  - the local verification above;
+  - the mutation results (18 of 19 real mutations caught; mutation 1, the §4.7 step-4 check, documented as an equivalent mutant; the no-op control passed);
+  - the `Close(nil)` clarification in "What to build", LIB-L8 and LIB-T1.
+
