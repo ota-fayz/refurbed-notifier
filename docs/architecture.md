@@ -7,7 +7,17 @@ Status: **Architecture design complete** (2026-11-27). AD1–AD13 are agreed and
 - AD6 §1/§7: the transport-level header bound;
 - AD3 §1: the first close observes its context while handoffs finish.
 
-No other decision changed.
+**Amended 2026-11-28 after the toolchain spikes** (ticket 02 findings F1 and F2, decided by the owner; reconciliation items R-A10 and R-A11 in §5):
+- AD5 H1: every request body is one-shot and non-replayable (F2; D3 clarified);
+- AD5 H2/H7: a transport-owned **connection registry** wraps the dial seam and closes every remaining connection before `Close` returns (F1);
+- AD5 D3 note: corrected for HTTP/2;
+- AD6 §7: registry and in-flight-dial accounting; qualification of the socket bound (OQ-8).
+
+**Further 2026-11-28 owner decision and spike** (R-A12; spec §9):
+- **OQ-7 (decided):** HTTP/2 stream-limit refusals are accepted as category 2 (AD5 D3 note).
+- **OQ-8 (decided; R-A13):** a context-aware slot semaphore of capacity exactly `C` in the connection registry enforces open sockets + in-flight dials ≤ C by construction (AD5 H3/H7). Registry shutdown is closing-first. Slot retention by retiring HTTP/2 connections is a recorded transport trade-off. 2C is not documented as a bound.
+
+AD5 H7 and LIB-T1 are kept exactly. AD1's constraint of no application goroutine beyond the `C` workers is unchanged. No other decision changed.
 
 Binding inputs: `docs/requirements.md` (D1–D29, 117 acceptance criteria, AC1–AC12), `GLOSSARY.md`, the assignment PDF.
 
@@ -62,6 +72,7 @@ notifier (module root, package notifier, one package)
 7. **Goroutine accounting** (clarified 2026-11-27):
    - The design guarantees **exactly `C` application worker goroutines** and **no** per-message or per-handler goroutines. `C` bounds concurrent attempts and handler invocations; it is **not** the process's total goroutine count.
    - `net/http.Transport` creates **internal connection goroutines** with their own lifecycle. Those aren't counted here. They end after the workers have finished and the library has closed the transport's idle connections (AD5 H7).
+   - _Clarification (2026-11-28, R-A11):_ before `Close` returns, the connection registry (AD5 H7) closes every connection the transport still holds, so these goroutines lose their sockets and exit asynchronously. The registry runs on the last worker's exit path and adds **no goroutine**: no watcher, no timer.
 
 **Rejected alternatives**
 - **M2, goroutine per admitted message:** up to `Q + C` message goroutines, extra runtime and stack overhead, more complicated shutdown coordination, and less explicit queue ownership. (Not impossible under the requirements. The `(Q + C) × S` estimate covers payload bytes only, not goroutine stacks.)
@@ -186,7 +197,7 @@ open ──first Close──▶ draining ──any participant's context ends─
 - **No** permanent goroutine per close caller to watch contexts. Each caller waits in its own call (`select` on `done` vs. its context).
 
 **7. Scope**
-- **Goroutines:** the shutdown uses **no application goroutines beyond the `C` workers** (AD1 qualification 7). `net/http.Transport`'s internal connection goroutines are outside that count and end after AD5 H7's idle-connection close.
+- **Goroutines:** the shutdown uses **no application goroutines beyond the `C` workers** (AD1 qualification 7). `net/http.Transport`'s internal connection goroutines are outside that count and end after AD5 H7's idle-connection close and connection-registry closure (amended 2026-11-28). The registry closure runs in the last worker's exit path.
 - Close's public return type and result shape: next decision (API).
 - Counter names, `WaitGroup` vs. manual worker-completion accounting, and condition-variable details are implementation choices.
 
@@ -274,11 +285,17 @@ open ──first Close──▶ draining ──any participant's context ends─
 - URL userinfo is removed from the request URL and sent as an explicit, precomputed `Authorization: Basic …` header. This mirrors `http.Client`'s rule (set when userinfo is present; the password is empty if absent), which `RoundTrip` alone doesn't apply.
 - There is **no public injection** of arbitrary clients or RoundTrippers.
 - The library keeps control over redirects, connection bounds, timeout behaviour, and lifecycle.
+- **Request body** _(amended 2026-11-28, R-A10, ticket 02 F2; D3 clarification)_: every request has a **one-shot, non-replayable** body, empty messages included.
+  - Construction: `Body = io.NopCloser(bytes.NewReader(msg))`, `ContentLength = int64(len(msg))`, `GetBody = nil`. Never `http.NoBody`.
+  - Once any body byte has been read, the transport can't send the request again. Only pre-send retries that Go can prove safe remain: connection unusable before the request was committed, and no body byte read.
+  - An empty message keeps a non-nil body with `ContentLength == 0`. Go then treats the length as unknown, so HTTP/1 may use chunked framing with an empty body, and HTTP/2 sends an empty body. Either way the receiver sees **zero payload bytes**. `Content-Length: 0` is not promised (LIB-NIL2 already allows "an equivalent empty body").
+  - This bounds what is sent (at most one request per admitted message). It is **not** an exactly-once guarantee (D3).
 
 **H2: Test seam**
 - An **unexported `DialContext` seam**, exposed only to the package's own tests through an `export_test.go` helper where necessary. The production public API (AD4) is unchanged.
 - `synctest`-compatible tests use an **in-memory HTTP receiver over in-memory connections**, and they exercise the **real production Transport configuration**, not a mock RoundTripper.
-- **Early implementation spike (required):** verify `net.Pipe`-style connections + `net/http` + TLS/HTTP2 where applicable + `testing/synctest`, on Go 1.26 and 1.27. **Not yet verified.**
+- **Early implementation spike (required):** verify `net.Pipe`-style connections + `net/http` + TLS/HTTP2 where applicable + `testing/synctest`, on Go 1.26 and 1.27. ~~Not yet verified.~~ **Verified 2026-11-27** on Go 1.26.11 and 1.27.4 (ticket 02 S1). No fallback is needed.
+- _(Amended 2026-11-28, R-A11.)_ Whichever dialer is in effect (the production `net.Dialer` or the test hook) is **wrapped by the connection registry** (H7). Tests therefore exercise the registry too.
 
 **H3: Redirects and connection limits**
 - _(Amended 2026-11-27, R-A7.)_ `Transport.RoundTrip` has **no redirect logic**. Every 3xx is returned as a response, its `Location` header is never parsed, and it is classified as an ordinary **category-1** non-2xx response with its exact status code. **No redirected request is ever issued.** _Previously:_ `http.Client.CheckRedirect` returned `http.ErrUseLastResponse`. That was superseded because `http.Client.Do` parses `Location` for 301/302/303/307/308 **before** consulting `CheckRedirect`, so an unparsable `Location` turned a 3xx into an error (category 2), contradicting D4/LIB-F6f (verified in Go 1.26.11 `client.go`).
@@ -290,6 +307,31 @@ open ──first Close──▶ draining ──any participant's context ends─
   - a finite `IdleConnTimeout`, with the value set in the defaults decision.
   - `MaxResponseHeaderBytes = 64 KiB` _(added 2026-11-27, R-A8)_. Larger response headers fail the attempt (category 2). It replaces Go's 10 MiB default. It is a transport-level bound and is accounted separately from notifier-owned buffers (AD6 §7).
 - `Q` and `C` remain distinct *application-level* admission and execution limits (AD2). The transport limits bound **sockets** (LIB-N4). In-flight requests are bounded independently by the `C` workers (LIB-N3, AD1).
+- _Socket-bound qualification (found 2026-11-28 while sizing the connection registry; **OQ-8**, decided 2026-11-28, R-A13):_
+  - On HTTP/2, Go's transport releases a connection's `MaxConnsPerHost` slot when it retires that connection from its pool (for example, when the receiver's concurrent-stream limit is reached). The HTTP/2 connection then closes its socket **itself**, possibly later (Go 1.26.11 and 1.27.4 `transport.go`, `closeLocked`: "HTTP/2 closes its connection itself").
+  - So open HTTP/2 sockets can **exceed `C`** for a while.
+    - Measured against Go's HTTP/2 server with a concurrent-stream limit of 1: up to **2C** open sockets (8 at C = 4, 32 at C = 16), on both versions.
+    - The peak didn't grow with N: it was the same for 4× more messages.
+    - With a stream limit of at least `C` it never exceeded `C`.
+  - LIB-N4 (a finite bound that doesn't grow with N) held in every run. Without further mechanism, however, **no strict bound is guaranteed**:
+    - On HTTP/2 the excess is measurable.
+    - On HTTP/1, `closeLocked` also frees the slot just **before** `conn.Close()`, so a new dial can overlap the old socket's close for a brief window.
+    - The observed 2C is **not** a bound and is not documented as one.
+  - **OQ-8 decision (owner, 2026-11-28; R-A13): strict C.** A context-aware slot semaphore of capacity exactly `C` is part of the connection registry (H7).
+    - **Mechanism:**
+      - a slot is reserved before every underlying dial, transferred to the tracked connection, and released only after the underlying `Close` returns;
+      - the wait observes the attempt context, the dial context and shutdown;
+      - there is no watcher goroutine.
+    - **Guarantee:** **open sockets + in-flight dials ≤ C** by construction, on HTTP/1, HTTP/2 and every proxy path. LIB-N4 is thereby met by construction.
+    - **Measured:** 0 violations, on both Go versions.
+    - **Throughput cost:** on HTTP/2 receivers whose stream limit is below `C`, some attempts wait for a slot until their own deadline T, then fail as category 2, unsent.
+    - **Transport trade-off, slot retention** (F7): a connection that net/http has stopped using keeps its slot until its socket closes.
+      - On Go 1.26.11, an HTTP/2 connection that receives `GOAWAY` while idle stays open until `IdleConnTimeout`, **30 s** after its last activity. On 1.27.4 it closes immediately.
+      - With `GOAWAY` on an active stream, the socket closes when that stream ends (≤ its attempt deadline).
+      - At C = 1 on 1.26.11, every request needing a new connection during that window failed at its own deadline: 11 consecutive requests, never sent.
+      - At C ≥ 2 the same scenario caused no failure.
+      - No request ever exceeded its attempt deadline. `IdleConnTimeout` and T are unchanged.
+    - Evidence: spec §9.3, ticket 02.
 - **Proxy:** `ProxyFromEnvironment`.
 - **Protocols:** HTTP/1.1, plus HTTP/2 for `https`. HTTP/2 is enabled **explicitly**, because the custom `DialContext` hook otherwise disables the transport's automatic HTTP/2. _Resolved by the technical specification (SD2):_ `Transport.Protocols`, built with `new(http.Protocols)`, `SetHTTP1(true)`, and `SetHTTP2(true)`.
 
@@ -322,12 +364,26 @@ open ──first Close──▶ draining ──any participant's context ends─
   - We **don't promise** that an over-limit response destroys the connection.
   - Our explicit read bound `L` is distinct from the transport's version-specific cleanup.
   - Behaviour is verified on **both** supported branches (1.26, 1.27), and the combined handling must stay bounded under both.
+  - _Verified 2026-11-27 (ticket 02 S2):_ Go 1.27.4 has `maxPostCloseReadBytes = 256 << 10` and `maxPostCloseReadTime = 50 ms`. Go 1.26.11 always discards a connection whose body was closed early. _Since 2026-11-28 (R-A11)_, a connection still draining at shutdown is closed by the connection registry (H7), so this drain never outlives `Close`.
 - **Requirements reconciled** (`docs/requirements.md`): D4 clarification ("valid response"), LIB-F6f refined, LIB-B1–B8 added.
 
 **D3 note: transport-level retries** (verified against go1.25.5 `net/http/transport.go`, `shouldRetryRequest`; to re-check on 1.26/1.27)
 - The notifier **never sends** `Idempotency-Key` or `X-Idempotency-Key`. Its plain POST is therefore **not** eligible for the transport's idempotent-request retry path, i.e. **no retry after any request bytes were written**.
 - _Correction to the wording proposed in review:_ "GetBody alone is insufficient" holds only for that path. Separately, the transport **may resend a POST** when a **reused** connection failed **before any byte was written** (`nothingWrittenError`), provided the body is empty or has `GetBody`, which it does for in-memory bodies. The receiver can't have seen the first try.
 - D3's "**one application-level attempt per admitted message**" is preserved.
+- _Amended 2026-11-28 (R-A10, ticket 02 S3 and F2). The text above is kept as history; it holds for HTTP/1 only._
+  - **HTTP/1** (`shouldRetryRequest`, `isReplayable`, `rewindBody`, identical in 1.26.11 and 1.27.4): with a replayable body, the only resends are safe pre-write ones.
+  - **HTTP/2 has its own rule**, which the text above missed. With a replayable body, Go 1.26 and 1.27 resend after `REFUSED_STREAM` and `GOAWAY`. Go 1.26 also resends after `RST_STREAM(PROTOCOL_ERROR)` once the receiver has read the whole request, without limit.
+  - **Resolution:** H1's non-replayable body. With `GetBody == nil`, neither layer can resend once a body byte has been read: HTTP/2 refuses with "cannot retry … after Request.Body was written", and HTTP/1 `rewindBody` returns `errCannotRewind`.
+  - **What remains** are retries where the request wasn't committed to a connection and no body byte was read: HTTP/2 `errClientConnUnusable`, and `http2isNoCachedConnError` at the transport level, guarded by `rewindBody`.
+  - **What is lost:**
+    - the HTTP/1 reused-connection `nothingWrittenError` resend (it needs `GetBody` or a known zero length), which now surfaces as category 2;
+    - the HTTP/2 `REFUSED_STREAM`/`GOAWAY` resends.
+  - _OQ-7 decision (owner, 2026-11-28; R-A12):_ the loss of those resends is **accepted**.
+    - A receiver with a low effective concurrent-stream limit may refuse requests before processing them. Such refusals may surface as **category 2**, because the library can't always tell them apart reliably from other transport errors.
+    - There is no automatic retry, and delivery is reported as **unconfirmed**.
+    - Generic category 2 is **not** described as safe to resubmit: it can also follow processing (a timeout or a reset after the receiver handled the POST).
+    - Guidance, not a guarantee: configure `C` no higher than a known effective stream limit, where practical.
 
 **H6: Safe error types and credential redaction**
 - **`HTTPStatusError`** exposes the status code. Its `Error()` string contains **only** the status code and standard status text: no URL, headers, or body.
@@ -341,6 +397,30 @@ open ──first Close──▶ draining ──any participant's context ends─
 **H7: Transport lifecycle**
 - After all `C` workers and their callbacks have completed (AD3 *finished*), call **`Transport.CloseIdleConnections`**. The transport is never closed while an attempt is still active.
 - Verify that **no idle pooled connection remains** after shutdown, on both supported Go versions. The validation must allow for the transport's asynchronous body cleanup (LIB-T1).
+- _Amended 2026-11-28 (R-A11, ticket 02 F1): the connection registry._ The guarantee above is unchanged. The mechanism is extended, because `CloseIdleConnections` alone leaves an HTTP/2 connection with a just-cancelled stream open until `IdleConnTimeout` (30 s). That happens because `closeIfIdle` skips a connection while `len(cc.streams) > 0`, and stream cleanup is asynchronous.
+  - **Ownership and tracking:**
+    - The transport's `DialContext` is a registry wrapper around the production dialer or test hook. Every returned `net.Conn` is wrapped and tracked.
+    - The registry, guarded by its own mutex, holds the tracked connections and the in-flight `DialContext` calls. Each in-flight dial gets a registry-owned cancel function.
+    - _(R-A13)_ The C-slot semaphore (H3, OQ-8): every dial reserves a slot first, and every tracked connection holds its slot until its underlying `Close` returns.
+  - **Lifecycle:** one-way `open → closing`. Once closing begins:
+    - new dials are refused without dialing;
+    - a dial that returns afterwards closes its connection at once and returns an error to the transport.
+  - **Closure** (**closing-first**; amended 2026-11-28, R-A13), run on the last worker's exit path once every worker and handler has completed, before `done` is closed:
+    1. under the registry mutex, `open → closing`;
+    2. waiting and new dials are woken and refused;
+    3. `Transport.CloseIdleConnections` **outside** the mutex, so net/http closes idle connections gracefully (the slots this frees can't start a dial);
+    4. cancel every in-flight dial;
+    5. close every remaining tracked connection outside the mutex;
+    6. wait until tracked connections, in-flight dials and slot tokens are all zero.
+
+    Only then does `Close` return. _(The first 2026-11-28 text called `CloseIdleConnections` before closing. That order is superseded.)_
+  - **Concurrency:**
+    - Connections are closed **outside** the registry mutex.
+    - `trackedConn.Close` is idempotent and safe under concurrent calls: the underlying `Close` runs once, and the connection leaves the registry and releases its slot only after the underlying close returns.
+    - There is **no watcher goroutine** and no timer (AD1, AD3 §6).
+  - **Closure style:** connections still active at closure are closed abortively, with no TLS `close_notify`. Idle connections were already closed through the transport in step 3.
+  - **Bounds:** the settle wait is bounded by the dialer's reaction to cancellation. TLS and proxy handshakes run on tracked connections, which step 5 closes. Resource accounting is in AD6 §7.
+  - **Result:** LIB-T1 holds on HTTP/1, TLS and HTTP/2, with no post-`Close` cleanup window. The registry also closes a Go 1.27 post-close drain directly. With the registry, LIB-T1's bounded-wait allowance is not needed at all, although it stays in the criterion.
 
 **Deferred to the defaults decision:** `L`, `IdleConnTimeout`, and the request-timeout default.
 
@@ -350,7 +430,11 @@ open ──first Close──▶ draining ──any participant's context ends─
 - `http.Client` with `CheckRedirect` → `ErrUseLastResponse` (superseded 2026-11-27, R-A7; see H3);
 - Go's default 10 MiB response-header limit (superseded 2026-11-27, R-A8);
 - "2xx headers = delivered";
-- keeping `*url.Error`, or redacting only the userinfo.
+- keeping `*url.Error`, or redacting only the userinfo;
+- _(2026-11-28, R-A10)_ a replayable request body (`GetBody`, `http.NoBody` for empty messages): lets Go 1.26 resend a fully-read POST without limit on HTTP/2;
+- _(2026-11-28, R-A11)_ accepting HTTP/2 connections that outlive `Close` by up to `IdleConnTimeout` (a 30 s post-`Close` cleanup window): weakens AD5 H7 / LIB-T1;
+- _(2026-11-28, R-A11)_ retrying `CloseIdleConnections` after a delay, or a watcher/timer goroutine: adds `Close` latency or a goroutine (AD1);
+- _(2026-11-28, R-A11)_ disabling HTTP/2: reverses SD2 and drops HTTP/2 receivers.
 
 ### AD6: Resource defaults and validation bounds ([ADR-0006](adr/0006-resource-defaults-and-bounds.md))
 
@@ -426,10 +510,11 @@ Exported constants cover the **configurable** library defaults (AD4 P1). L and I
 | Diagnostic detail queue (executable) | D × 1 KiB | ≈ **2 MiB** | same (fixed) |
 | Writer render buffer (executable) | one record | ≤ **1 KiB** | same |
 | Response-drain scratch (library; one fixed 8 KiB buffer per worker, AD5 H5) | C × 8 KiB | **128 KiB** | **512 KiB** |
-| **Total bounded data** (all notifier-owned buffers above; the OS pipe buffer is excluded, per EXE-B2) | | **≈ 68.3 MiB** (71 574 658 B) | **≈ 1.14 GiB** (1 219 036 738 B) |
-| Sockets to the receiver | ≤ C (AD5 H3) | **16** | **64** |
+| Connection registry (library; AD5 H7; added 2026-11-28, R-A11): one entry per open socket (wrapper + map slot) plus one per in-flight dial (cancel function + its context) | entries × ≤ 256 B (an upper estimate on 64-bit platforms, to be confirmed by benchmark in the implementing ticket). Entries (open sockets + in-flight dials) are **≤ C by construction**, through the C-slot semaphore (OQ-8, R-A13). | C × 256 B = **4 KiB** | C × 256 B = **16 KiB** |
+| **Total bounded data** (all notifier-owned buffers above; the OS pipe buffer is excluded, per EXE-B2) | | **≈ 68.3 MiB** (71 578 754 B; was 71 574 658 B before the registry row) | **≈ 1.14 GiB** (1 219 053 122 B; was 1 219 036 738 B) |
+| Sockets to the receiver | **≤ C by construction** (open sockets + in-flight dials), on HTTP/1, HTTP/2 and every proxy path, through the registry's C-slot semaphore (AD5 H3/H7, OQ-8, R-A13). `MaxConnsPerHost = C` alone would not be strict (AD5 H3 qualification). A retiring connection keeps its slot until its socket closes: up to `IdleConnTimeout` (30 s) on Go 1.26 after an idle `GOAWAY`. Every socket is closed before `Close` returns. | **16** | **64** |
 | Response headers read by the transport (**transport-level bound, not notifier-owned, not in the total above**; added 2026-11-27, R-A8) | ≤ 64 KiB per in-flight attempt (HTTP/2: 64 KiB + 320 B header-list units) × C | ≈ **1 MiB** | ≈ **4 MiB** |
-| Library **application** goroutines | exactly C workers (AD1); `net/http.Transport`'s internal connection goroutines are **excluded**. They're tied to its connections (≤ C sockets) and end after the idle-connection close that follows worker completion (AD5 H7) | **16** | **64** |
+| Library **application** goroutines | exactly C workers (AD1); `net/http.Transport`'s internal connection goroutines are **excluded**. They're tied to its connections (see the socket row) and end after the idle-connection close and registry closure that follow worker completion (AD5 H7). The registry adds **no** goroutine. | **16** | **64** |
 
 **8. Reference assumptions** (sizing inputs, not facts guaranteed by any platform)
 - **FD limits** vary by OS, process launcher, systemd/service configuration, and container settings. There is no single universal limit per OS.
@@ -894,7 +979,10 @@ No ADR: this is a placement convention, not an architectural trade-off.
 - **The D29 caveat:** `net/http` may log on its own; the library never touches the global logger.
 - **Resource and lifecycle guarantees:**
   - (Q + C) × S;
-  - ≤ C sockets;
+  - at most C open sockets at any instant (OQ-8, 2026-11-28), and the slot-retention trade-off for retiring HTTP/2 connections;
+  - _(OQ-7, 2026-11-28)_ HTTP/2 stream-limit refusals are category 2 and are not retried; category 2 is not safe to resubmit in general; guidance to configure C no higher than a known effective stream limit;
+  - no connection survives `Close`; active ones are closed abortively (AD5 H7, 2026-11-28);
+  - one-shot request bodies: no transport resend after any body byte, and not exactly-once (AD5 H1, 2026-11-28);
   - Close semantics, escalation, and no handler after Close (D6, D7, AD6).
 
 **Executable: `README.md`**
@@ -930,18 +1018,18 @@ Test kinds:
 | LIB-F2, LIB-F4 | owned transport; POST to the fixed (userinfo-free) URL via `Transport.RoundTrip`, which never follows redirects (AD5 H1, H3, as amended by R-A7) | `notifier` transport | U |
 | LIB-F3, LIB-F3a, LIB-F6a, LIB-F6c | `Notify` sequence, three sentinels and their precedence; admission errors never reach the handler (AD2 §3, AD4 P2/P3/P8) | `notifier` ledger | U |
 | LIB-F5, LIB-P1 | copy-on-admission snapshot, raw body (AD2 §3, AD4 P2) | `notifier` ledger | U |
-| LIB-F6b, LIB-F6e, LIB-F6d | one attempt per admitted message on a worker; handler on the same worker; ≤ C at once (AD1, AD4 P4/P5, AD5 D3 note) | `notifier` workers | U |
+| LIB-F6b, LIB-F6e, LIB-F6d | one attempt per admitted message on a worker; handler on the same worker; ≤ C at once; non-replayable request body, so the transport never resends a consumed body (AD1, AD4 P4/P5, AD5 H1 and D3 note, as amended 2026-11-28) | `notifier` workers | U |
 | LIB-F6f, LIB-F6g, LIB-B1–B8 | bounded drain to L; classification table; safe error types (AD5 H3–H6, AD6 L) | `notifier` transport | U (dial hook) |
 | LIB-F6h, LIB-F6i | attempt context is the only deadline; zero/negative/positive rule (AD5 H4, AD4 P1, AD6) | `notifier` | U |
-| LIB-T1 | `CloseIdleConnections` after *finished* (AD5 H7, AD3) | `notifier` shutdown | U (dial hook) |
+| LIB-T1 | `CloseIdleConnections` after *finished*, then connection-registry closure before `Close` returns (AD5 H7 as amended 2026-11-28, AD3) | `notifier` shutdown, transport | U (dial hook; HTTP/1, TLS, HTTP/2, proxies) |
 | LIB-N1 | lock held only for O(1) decisions; no I/O or waiting (AD2 §3) | `notifier` ledger | U |
 | LIB-N2 | Q + C budget; three-outcome invariant; payload bound (AD2, AD3, AD6 §7) | `notifier` | U |
 | LIB-N3, LIB-N5 | exactly C workers, running in parallel (AD1) | `notifier` workers | U |
-| LIB-N4 | `MaxConnsPerHost` / `MaxIdleConnsPerHost` / `MaxIdleConns` = C (AD5 H3) | `notifier` transport | U (dial-hook count) |
+| LIB-N4 | `MaxConnsPerHost` / `MaxIdleConnsPerHost` / `MaxIdleConns` = C (AD5 H3), plus the registry's C-slot semaphore: sockets + in-flight dials ≤ C by construction (AD5 H3/H7, R-A13) | `notifier` transport, registry | U (dial-hook count; HTTP/1 and HTTP/2) |
 | LIB-O1 | no ordering contract, documented (AD4; D8; AD13) | `doc.go` / API comments | Doc |
 | LIB-P2 | Content-Type default, override, media-type validation (AD4 P1) | `notifier` config | U |
 | LIB-P3, LIB-P4 | size check before the lock; reserve before copy (AD2 §3, AC1) | `notifier` ledger | U (race) |
-| LIB-NIL1–NIL4 | nil handled as empty in the same `Notify` path (AD2, D25) | `notifier` ledger | U |
+| LIB-NIL1–NIL4 | nil handled as empty in the same `Notify` path (AD2, D25); an empty body is one-shot like any other, and the receiver sees zero payload bytes (AD5 H1, 2026-11-28) | `notifier` ledger, transport | U |
 | LIB-Q1–Q3 | single Q + C budget, released after the terminal outcome (AD2 §1/§5, AD6) | `notifier` ledger | U |
 | LIB-L1–L9 | state machine `open → draining → interrupting → finished`; shared result; `done` broadcast (AD3, AD2 §4) | `notifier` shutdown | U (`synctest`) |
 | LIB-C1–C3 | one mutex linearises Notify, Close and attempt start (AD2, AD3 §3) | `notifier` | U (race) |
@@ -979,7 +1067,7 @@ Test kinds:
 | AC7 | AD7 §3.9, AD6 §3: S + 1 content-byte lookahead plus terminator |
 | AC8 | AD8: `synctest` with the standard `time` package |
 | AC9 | AD5 H6, AD10 DR1/DR8: no URL in any error or output text |
-| AC10 | AD5 H2: unexported dial hook plus in-memory connections (spike pending) |
+| AC10 | AD5 H2: unexported dial hook plus in-memory connections (spike S1 verified 2026-11-27); the registry wraps the hook (AD5 H7) |
 | AC11 | AD6 §3, AD7 §3: P ≥ S + 64; one reserved credit |
 | AC12 | AD7 §4, AD9 §5: commit = receive; never join the reader |
 
@@ -990,10 +1078,15 @@ Test kinds:
 **Library**
 1. **Admission budget:** admitted-but-unfinished ≤ Q + C. Admission is decided **only** under the ledger mutex, purely by count (AD2).
 2. **Work-channel send never blocks** for a reserved Notify (AD2 proof). **No send after the channel is closed:** close waits for in-progress reservations (AD2 §4).
-3. **≤ C** concurrent attempts or handler invocations. **Exactly C application worker goroutines**, and none per message or per handler (AD1). `net/http.Transport`'s internal goroutines aren't part of this count; they end after AD5 H7's idle-connection close.
+3. **≤ C** concurrent attempts or handler invocations. **Exactly C application worker goroutines**, and none per message or per handler (AD1). `net/http.Transport`'s internal goroutines aren't part of this count; they end after AD5 H7's idle-connection close and registry closure, and the registry adds no goroutine.
 4. **Exactly one terminal outcome per admitted message.** Attempt start is linearised with `draining → interrupting` under the same mutex (AD3 §3).
 5. **Shutdown is one-way.** The result is fixed exactly once by the last exiting worker. **No handler runs after any `Close` returns** (AD3).
 6. **The library mutex is never held** across a payload copy, I/O, a handler call, or a wait (AD2 §3).
+
+**Library, added 2026-11-28 (R-A10, R-A11)** (these don't renumber the list)
+- **No request is sent twice by the transport after any body byte was read** (AD5 H1).
+- **When `Close` returns, the connection registry holds no connection, no pending dial and no slot token**, and every connection it ever tracked has been closed (AD5 H7). The registry mutex is never held across a dial, a wait or a `Close`.
+- **Open sockets + in-flight dials ≤ C at every instant.** A slot is released only after its socket's underlying `Close` has returned (AD5 H3/H7, R-A13).
 
 **Executable**
 
@@ -1038,11 +1131,24 @@ Test kinds:
 | R-A8 | gap (AC2) | Go's default 10 MiB response-header limit. **Resolved:** `MaxResponseHeaderBytes = 64 KiB` (AD5 H3, AD6 §1/§7, ADR-0005/0006), accounted as a transport-level bound separate from notifier-owned buffers. |
 | R-A9 | latent race (AD3 §1 wording) | Waiting for in-progress handoffs before observing the context could delay an interrupt and let queued attempts start after the deadline. **Resolved:** AD3 §1 and ADR-0003 clarified; the first close waits for handoffs while observing its context (spec §4.7). |
 
-**Open implementation-phase verifications** (recorded, not architectural decisions):
-- the AD5 H2 spike (`net.Pipe`-style connections + `net/http` + TLS/HTTP2 + `synctest`);
-- the AD5 H5 transport cleanup on Go 1.26 / 1.27;
-- the AD5 D3 transport-retry behaviour: verified on Go 1.26.11 (`shouldRetryRequest`, inside `Transport.roundTrip`); still to re-check on 1.27;
-- `MaxResponseHeaderBytes` enforcement for HTTP/1 and HTTP/2 on Go 1.26 / 1.27 (spec spike S4);
+**Reconciliation items from the toolchain spikes (2026-11-28; ticket 02, owner decisions F1 and F2):**
+
+| ID | Kind | Resolution |
+| --- | --- | --- |
+| R-A10 | incorrect fact (AD5 D3 note, ADR-0005, D3 clarification) | On HTTP/2, Go resends a POST the receiver has already read, after `REFUSED_STREAM`/`GOAWAY`. Go 1.26 also does so after `PROTOCOL_ERROR`, without limit. **Resolved (F2):** every request body is one-shot and non-replayable, empty messages included (AD5 H1). D3 is clarified with a dated note that keeps its history. The AD5 D3 note and ADR-0005 are amended. LIB-NIL2 is unchanged; `Content-Length: 0` is no longer promised for empty messages. |
+| R-A11 | guarantee gap (AD5 H7 / LIB-T1 on HTTP/2) | `CloseIdleConnections` leaves an HTTP/2 connection with a just-cancelled stream open until `IdleConnTimeout`. **Resolved (F1):** a transport-owned connection registry closes every remaining connection before `Close` returns (AD5 H2/H7, AD6 §7, ADR-0005, ADR-0006). AD5 H7 and LIB-T1 are kept exactly. No goroutine is added (AD1). |
+
+| R-A12 | accepted cost (R-A10) | **OQ-7 decided (owner, 2026-11-28):** HTTP/2 stream-limit refusals may surface as category 2, with no automatic retry and delivery reported as unconfirmed. Generic category 2 is not claimed safe to resubmit. Guidance (not a guarantee): `C` no higher than a known effective stream limit. Recorded in the D3 decision note, requirements §3.4, the AD5 D3 note, ADR-0005 and spec §9.1. |
+
+| R-A13 | missing strict bound (AD5 H3, AD6 §7) | **OQ-8 decided (owner, 2026-11-28):** a context-aware C-slot semaphore in the connection registry makes open sockets + in-flight dials ≤ C hold by construction. Registry shutdown is closing-first. Slot retention by retiring HTTP/2 connections (up to 30 s on Go 1.26.11 after an idle `GOAWAY`) is recorded as a transport trade-off, with `IdleConnTimeout` and T unchanged. Recorded in AD5 H3/H7, AD6 §7, ADR-0005, ADR-0006, requirements §3.4 and spec §4.6/§9. |
+
+**Open items:** none. OQ-7 and OQ-8 are decided.
+
+**Open implementation-phase verifications** (recorded, not architectural decisions). The first four were **done 2026-11-27/28** (ticket 02, completed):
+- ~~the AD5 H2 spike (`net.Pipe`-style connections + `net/http` + TLS/HTTP2 + `synctest`)~~: verified (S1);
+- ~~the AD5 H5 transport cleanup on Go 1.26 / 1.27~~: verified (S2), and superseded at shutdown by the registry (R-A11);
+- ~~the AD5 D3 transport-retry behaviour~~: HTTP/1 unchanged on 1.27 (S3); the HTTP/2 rule led to R-A10;
+- ~~`MaxResponseHeaderBytes` enforcement for HTTP/1 and HTTP/2 on Go 1.26 / 1.27 (spec spike S4)~~: verified on both protocols and both versions;
 - the exact field and format details of the error types (AD4 P5, AD5 H6): settled in the technical specification §4.2;
 - ~~WaitGroup vs. condition variable (AD2, AD3)~~: resolved by R-A9 (mutex counter + `handoffsDone` channel);
 - ~~the choice between `ForceAttemptHTTP2` and `Transport.Protocols` (AD5 H3)~~: resolved, `Transport.Protocols` via setters (spec SD2).

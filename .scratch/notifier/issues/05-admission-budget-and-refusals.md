@@ -2,7 +2,7 @@
 
 **What to build:** Notify enforces the exact Q + C admission budget under the ledger mutex and refuses at once and distinguishably when it can't admit: too large, closed, queue full, in that order. Refusals allocate nothing retained. In-flight attempts and connections stay bounded under any burst, and the whole path is race-free.
 
-**Blocked by:** 03 (Library tracer bullet: one message delivered end to end)
+**Blocked by:** 03 (Library tracer bullet: one message delivered end to end), 08 (HTTPS, HTTP/2, Basic auth and the header limit)
 
 **Status:** ready-for-agent
 
@@ -35,7 +35,11 @@
 
 - [ ] **LIB-C1**: **Concurrent notify** (D12): many goroutines calling Notify report no data races under `-race`. *Verified by:* Ur `TestConcurrentNotify_Race`
 - [ ] **LIB-N3**: **Bounded in-flight attempts** (D9): at most C attempts are in flight at once. *Verified by:* Us `TestInFlightBound`
-- [ ] **LIB-N4**: **Bounded connections** (D9): active plus idle TCP connections stay below a bound that does not grow with burst size. *Verified by:* Us `TestConnectionBound` (fast, slow, hanging, close-per-response receivers; peak open ≤ C)
+- [ ] **LIB-N4**: **Bounded connections** (D9): active plus idle TCP connections stay below a bound that does not grow with burst size. The connection registry's C-slot semaphore enforces the strict bound **open sockets + in-flight dials ≤ C** for both HTTP/1 and HTTP/2 (spec §4.6, revision 3, OQ-8). *Verified by (gating):*
+  - **HTTP/1 variants of `TestConnectionBound`** (Us, spec §5.11), implemented in this ticket: fast, slow, hanging and close-per-response receivers; C ∈ {1, 2, 4, 16}; N and 4N messages; peak underlying sockets ≤ C and peak sockets + in-flight reservations ≤ C.
+  - **HTTP/2 variants of `TestConnectionBound`**, implemented in ticket 08 (this ticket is blocked by 08): server stream limits 1, 2 and ≥ C, with the same assertions.
+  - **Core registry/semaphore invariants**, implemented in ticket 03 (in-package): `TestRegistry_SlotWaitHonoursAttemptDeadline` and `TestRegistry_SlotReleasedAfterUnderlyingClose`.
+  - _Not gating here:_ `TestRetiredConnection_SlotLifetime` and `TestRegistry_ShutdownWakesSlotWaiters` are shutdown and connection-lifecycle tests. They are implemented in ticket 09 and verify LIB-T1 there.
 
 ## Done when
 

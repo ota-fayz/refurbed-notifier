@@ -1,6 +1,6 @@
 # Requirements: notifier (back01)
 
-Status: **Requirements engineering complete** (2026-11-27). 29 decisions (D1–D29), 117 acceptance criteria, no open questions or reconciliation items. Architecture-phase clarifications and amendments (D3, D4, D24, D26, EXE-B2, EXE-G5, LIB-F3a) are marked inline with their date and AD reference. Technical-specification clarifications T1 (D17 point 3 / EXE-E4: partial line at a read error) and T2 (LIB-L8 scope) are recorded in §3.3 and marked inline; they change no decision text and weaken no criterion. These requirements remain **normative**. The mechanisms selected to meet them, and the rejected alternatives, are recorded and mapped in `docs/architecture.md` (AD1–AD13) and `docs/adr/`.
+Status: **Requirements engineering complete** (2026-11-27). 29 decisions (D1–D29), 117 acceptance criteria, no open questions or reconciliation items. Architecture-phase clarifications and amendments (D3, D4, D24, D26, EXE-B2, EXE-G5, LIB-F3a) are marked inline with their date and AD reference. Technical-specification clarifications T1 (D17 point 3 / EXE-E4: partial line at a read error) and T2 (LIB-L8 scope) are recorded in §3.3 and marked inline; they change no decision text and weaken no criterion. Toolchain-spike clarifications F1 (connection registry; no requirement change) and F2 (D3: non-replayable request bodies), the OQ-7 decision (HTTP/2 stream-limit refusals are category 2, with no retry and no "safe to resubmit" claim), and the OQ-8 decision (a strict socket bound C through a slot semaphore) are recorded in §3.4 and marked inline (2026-11-28). They also change no decision text and weaken no criterion. These requirements remain **normative**. The mechanisms selected to meet them, and the rejected alternatives, are recorded and mapped in `docs/architecture.md` (AD1–AD13) and `docs/adr/`.
 
 Source of truth: `refurbed_-_Backend_take_home_assignment.pdf` (1 page). Quotes below are verbatim.
 
@@ -327,6 +327,17 @@ These record how a gap in the decision texts was closed. They don't rewrite D17,
 | T1 (spec OQ-3) | D17 point 3 says input is "treated as ended" after a non-EOF read error, but D21 L2 only defines an unterminated final line at **EOF**. What happens to an incomplete line held by the reader when the read error occurs was unspecified. | The incomplete partial line (bytes after the last LF, including an overlong line still being discarded) is **discarded**. It is **not** a message and **not** any outcome (not too large, not invalid encoding, not not-submitted). The read error itself is counted **exactly once**. The diagnostic states that a partial line was discarded (an explicit `PartialLineDiscarded` flag on the input event and the report record). Every complete line before the error is handled normally (EXE-E4 unchanged). Rationale: consistent with D28's treatment of partial lines, and never submits possibly truncated data. |
 | T2 (spec OQ-5) | LIB-L8 says no handler runs after "any close call has returned". `Close(nil)` (AD4 P6, LIB-X2) returns at once with an ordinary error and does not join the shutdown, so a literal reading would make LIB-L8 unsatisfiable. | LIB-L8 applies to valid `Close(ctx)` calls with a **non-nil** context. `Close(nil)` stays an immediate ordinary error with no lifecycle effect. |
 
+### 3.4 Clarifications from the toolchain spikes (2026-11-28; ticket 02 findings F1 and F2, decided by the owner)
+
+Neither item changes a decision text or an acceptance criterion. Both are recorded in `docs/architecture.md` (R-A10, R-A11), ADR-0005, ADR-0006 and the technical specification.
+
+| ID | Finding | Resolution |
+| --- | --- | --- |
+| F2 | The D3 transport-retry clarification (2026-11-27) is false for HTTP/2. With a replayable body, Go resends a POST that the receiver has already read: after `REFUSED_STREAM`/`GOAWAY`, and on Go 1.26 also, without limit, after `PROTOCOL_ERROR`. | **D3 clarified (2026-11-28):** every request body is one-shot and non-replayable, empty messages included. Only safe pre-send connection retries remain. Not an exactly-once guarantee. LIB-NIL2 is unchanged: it already allows "an equivalent empty body", and an empty message may now go out with chunked framing on HTTP/1. |
+| F1 | After an interrupted HTTP/2 attempt, `Transport.CloseIdleConnections` can leave one connection open until `IdleConnTimeout` (30 s), which would contradict LIB-T1 and AD5 H7 for HTTP/2. | **No requirement change.** A transport-owned connection registry closes every remaining connection before `Close` returns (AD5 H7 amended). LIB-T1 and AD5 H7 are kept exactly. There is no post-`Close` cleanup window. |
+| OQ-7 | With one-shot bodies (F2), an HTTP/2 receiver whose concurrent-stream limit is below `C` can refuse some requests before processing them. Go no longer resends them. | **Decided (owner, 2026-11-28); see the D3 decision note.** Refusals may surface as category 2, with no automatic retry, and delivery is reported as unconfirmed. Generic category 2 is **not** claimed safe to resubmit, because it can also follow processing. Guidance, not a guarantee: configure `C` no higher than a known effective stream limit. No criterion changes. |
+| OQ-8 | On HTTP/2, open sockets were observed above `C` (Go releases a retiring connection's per-host slot before its socket closes), so the architecture's "sockets ≤ C" did not hold. | **Decided (owner, 2026-11-28).** A context-aware slot semaphore of capacity exactly `C` inside the connection registry enforces open sockets + in-flight dials ≤ C by construction, so LIB-N4 is met by construction. Registry shutdown is closing-first. Transport trade-off: a retiring HTTP/2 connection keeps its slot until its socket closes (up to `IdleConnTimeout`, 30 s, on Go 1.26.11 after an idle `GOAWAY`). Requests needing a new connection meanwhile may fail at their own deadline as category 2, unsent. `IdleConnTimeout` and T are unchanged. No requirement change (architecture R-A13, spec §9). |
+
 ---
 
 ## 4. Agreed decisions
@@ -383,6 +394,34 @@ Decisions are recorded here only after explicit discussion and agreement.
   - The notifier never sends idempotency headers, so Go's transport never resends a POST after any of its bytes were written.
   - The transport may resend a POST on a new connection only when a *reused* connection failed **before any byte was written**. The receiver can't have seen that try.
   - "One application-level attempt" is unaffected.
+  - _Superseded for HTTP/2 by the clarification of 2026-11-28 below. Kept as history._
+- **Clarification (toolchain spikes, ticket 02 finding F2, 2026-11-28): request bodies are non-replayable.** This supersedes the transport-retry clarification above. The decision itself is unchanged.
+  - **What the spike found.** Measured on Go 1.26.11 and 1.27.4, the 2026-11-27 clarification is **false for HTTP/2**. With a replayable request body (`GetBody` set, or `http.NoBody`), Go's HTTP/2 client re-sends a POST that the receiver has already read in full:
+    - after `REFUSED_STREAM` or `GOAWAY`, on both versions;
+    - on Go 1.26 also after `RST_STREAM(PROTOCOL_ERROR)`, with no limit (101 POSTs in 0 s of fake time against a peer that always resets).
+  - **Three distinct things:**
+    1. **One application-level attempt** (this decision): the library calls `Transport.RoundTrip` once for each admitted message it attempts, and never again for that message. Unchanged.
+    2. **A replayable request body:** a body the transport can produce a second time. With one, the transport may send the request again *inside* that single `RoundTrip`. The library therefore builds **every** request with a **one-shot, non-replayable** body, empty messages included: a one-time reader, `GetBody == nil`, and never `http.NoBody`. Once any byte of the body has been read, the transport cannot send the request again.
+    3. **Safe pre-send connection retries:** the only transport-internal retries that remain are the ones Go takes when it can establish that the request was **not processed** and its body was **not consumed**. That means the connection was found unusable before the request was committed to it (for example HTTP/2 `errClientConnUnusable`, or the no-cached-connection path), and Go's own body tracking shows no byte was read.
+       - Every other transport failure ends the attempt as a **category-2** delivery error (D4).
+       - That includes a reused HTTP/1 connection that failed before writing (the receiver never saw it, but the transport can't replay a one-shot body), and an HTTP/2 stream refused after its body was written.
+  - **Not exactly-once.** These rules bound what the client sends: the receiver gets at most one request per admitted message from the library and its transport.
+    - They don't guarantee exactly-once processing. Distinctions 1–3 above still hold.
+    - A category-2 error can still mean "processed, response lost".
+    - A resubmission by the caller can still produce duplicates.
+  - **Known cost (measured 2026-11-28).** Against an HTTP/2 receiver that advertises a concurrent-stream limit below `C`:
+    - Some attempts on newly opened connections fail as category 2, although the receiver never processed them.
+    - Measured against Go's HTTP/2 server: up to 84 of 1 600 attempts (5.3 %) with `C = 16` and a limit of 1. None failed when the limit was at least `C`.
+    - The safe retries in point 3 don't cover these cases, because the body had already been read.
+- **Decision (owner, 2026-11-28; spec OQ-7): HTTP/2 stream-limit refusals are accepted as category 2.**
+  - **What happens:** a receiver with a low effective concurrent-stream limit may refuse requests **before** processing them.
+  - **Classification:** such refusals may surface as **category 2** (D4). The library cannot always reliably tell them apart from other transport errors, and the HTTP/2 error types differ between Go versions.
+  - **No automatic retry.** D3 is unchanged: one application-level attempt, and no transport replay of a consumed body.
+  - **Reported as unconfirmed:** the delivery error means "delivery not confirmed" (distinction 2 above).
+  - **Category 2 is not "safe to resubmit".** A category-2 error may also occur **after** the receiver processed the POST, for example on a timeout or a reset after processing. Measured 2026-11-28: with a hanging receiver, most category-2 failures had been processed. A caller that resubmits accepts possible duplicates (distinction 3 above).
+  - **Operational guidance, not a guarantee:** when the receiver's effective concurrent-stream limit is known, configure `C` no higher than that limit where practical.
+  - All acceptance criteria and the one-application-level-attempt semantics are unchanged.
+  - "One application-level attempt", LIB-F6e and LIB-NIL2 are unchanged. No acceptance criterion changes.
 - **Rejected alternatives:**
   - B (built-in limited retries with backoff).
   - C (configurable retries, off by default): it would still need B's full design and testing now.

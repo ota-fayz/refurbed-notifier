@@ -1,6 +1,6 @@
 # Resource defaults are derived from each other; hard maximums keep every bound real
 
-Status: accepted (AD6); amended 2026-11-27 (transport-level response-header bound added, alongside the ADR-0005 amendment)
+Status: accepted (AD6); amended 2026-11-27 (transport-level response-header bound added, alongside the ADR-0005 amendment); amended 2026-11-28 (connection-registry accounting and the HTTP/2 socket-bound qualification, alongside ADR-0005 amendment 2)
 
 **Defaults:**
 - **Library:** C = 16, Q = 1 024, S = 64 KiB, T = 5 s, L = 64 KiB, IdleConnTimeout = 30 s.
@@ -35,7 +35,8 @@ The values were chosen as a **system**, not one by one:
 | Diagnostic queue D × 1 KiB | 2 MiB | 2 MiB |
 | Writer render buffer | 1 KiB | 1 KiB |
 | Response-drain scratch C × 8 KiB | 128 KiB | 512 KiB |
-| **Total** | **≈ 68.3 MiB** | **≈ 1.14 GiB** |
+| Connection registry, ≤ 256 B per entry × entries (added 2026-11-28; see below; entries ≤ C by construction) | C × 256 B = 4 KiB | C × 256 B = 16 KiB |
+| **Total** | **≈ 68.3 MiB** (71 578 754 B) | **≈ 1.14 GiB** (1 219 053 122 B) |
 
 ## Transport-level bound (added 2026-11-27; not a notifier-owned buffer, not part of the total above)
 
@@ -44,6 +45,25 @@ The values were chosen as a **system**, not one by one:
 | Response headers read by the transport (`MaxResponseHeaderBytes = 64 KiB`, ADR-0005) | 64 KiB (HTTP/1); 64 KiB + 320 B (HTTP/2 header-list units) | ≈ 1 MiB | ≈ 4 MiB |
 
 This replaces Go's implicit default of 10 MiB per response (≈ 640 MiB at C = 64). Headers above the limit end the attempt as a category-2 delivery error. The line-assembly row above is unchanged as a bound. The technical specification implements it as a **capacity** bound, `cap ≤ S + 1`, because the terminator is never stored.
+
+## Connection registry and in-flight dials (added 2026-11-28; ADR-0005 amendment 2)
+
+The library's transport-owned connection registry holds:
+- one entry per **open socket**: the `trackedConn` wrapper plus its map slot;
+- one entry per **in-flight dial**: a registry-owned cancel function and its context.
+
+Each entry is estimated at **≤ 256 B** on 64-bit platforms. The implementing ticket confirms that figure with a benchmark and corrects this row if it is wrong.
+
+| Quantity | Bound | Defaults (C = 16) | Hard maximum (C = 64) |
+| --- | --- | --- | --- |
+| Registry entries (open sockets + in-flight dials, at any instant) | **≤ C by construction**, through the registry's C-slot semaphore (OQ-8, decided 2026-11-28). Every underlying socket holds one of C slot tokens from before its dial until its underlying `Close` returns. | ≤ 16 entries, ≤ 4 KiB | ≤ 64 entries, ≤ 16 KiB |
+| Why `MaxConnsPerHost = C` alone is not enough (rationale) | The transport frees a per-host slot **before** the socket closes: just before `conn.Close()` on HTTP/1, and on retirement on HTTP/2. Without the semaphore, up to 2C sockets were observed on HTTP/2, and that is not a bound. | — | — |
+| Slot retention (transport trade-off) | A retiring connection holds its slot until its socket closes: up to `IdleConnTimeout` (30 s) after an idle `GOAWAY` on Go 1.26.11, and ≈ 0 on 1.27.4. Meanwhile only C − k new connections can open. Affected attempts fail at T, unsent. `IdleConnTimeout` and T are unchanged. | — | — |
+
+- The registry adds **no** goroutine.
+- It never creates connections. It tracks the ones the transport creates, delays a dial until a slot is free (observing the attempt deadline), and closes them all at shutdown.
+- Before `Close` returns, every tracked socket is closed, and the registry is empty.
+- The semaphore makes "≤ C sockets" a proven bound, and LIB-N4 is met by construction.
 
 ## Considered options
 
