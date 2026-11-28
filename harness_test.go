@@ -6,6 +6,7 @@ package notifier_test
 // script. Everything runs inside a testing/synctest bubble.
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -26,7 +27,8 @@ type memnet struct {
 	mu                sync.Mutex
 	open, peak, total int
 	addrs             []string
-	refuse            bool // scripted: dials fail with ECONNREFUSED
+	refuse            bool       // scripted: dials fail with ECONNREFUSED
+	dialled           []*memConn // client ends, in dial order
 	conns             chan net.Conn
 	done              chan struct{}
 	closeOnce         sync.Once
@@ -61,9 +63,16 @@ func (m *memnet) DialContext(ctx context.Context, network, addr string) (net.Con
 	m.total++
 	m.peak = max(m.peak, m.open)
 	m.addrs = append(m.addrs, addr)
+	mc := &memConn{Conn: c, m: m}
+	m.dialled = append(m.dialled, mc)
 	m.mu.Unlock()
-	return &memConn{Conn: c, m: m}, nil
+	return mc, nil
 }
+
+// FailNextWrite makes the next Write on the i-th dialled client connection
+// (0-based) fail without writing a byte (spec §5.3: "a connection's next
+// Write can be made to fail with 0 bytes written").
+func (m *memnet) FailNextWrite(i int) { m.mu.Lock(); m.dialled[i].failNext = true; m.mu.Unlock() }
 
 // Refuse scripts every later dial to fail as "connection refused".
 func (m *memnet) Refuse(on bool) { m.mu.Lock(); m.refuse = on; m.mu.Unlock() }
@@ -94,8 +103,20 @@ func (memAddr) String() string  { return "localhost:0" }
 
 type memConn struct {
 	net.Conn
-	m    *memnet
-	once sync.Once
+	m        *memnet
+	once     sync.Once
+	failNext bool // guarded by m.mu
+}
+
+func (c *memConn) Write(p []byte) (int, error) {
+	c.m.mu.Lock()
+	fail := c.failNext
+	c.failNext = false
+	c.m.mu.Unlock()
+	if fail {
+		return 0, errors.New("memnet: injected write failure (0 bytes written)")
+	}
+	return c.Conn.Write(p)
 }
 
 func (c *memConn) Close() error {
@@ -125,7 +146,8 @@ type receiver struct {
 }
 
 func (rv *receiver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	body, _ := io.ReadAll(r.Body) // harness rule 2: consume the body first
+	body, _ := io.ReadAll(r.Body)                // harness rule 2: consume the body first
+	r.Body = io.NopCloser(bytes.NewReader(body)) // respond may read it again
 	rv.mu.Lock()
 	rv.reqs = append(rv.reqs, recorded{r.Method, r.RequestURI, r.Host, r.Header.Clone(), body})
 	rv.inFlight++
@@ -269,4 +291,68 @@ func mustNotify(t *testing.T, c *notifier.Client, msg []byte) {
 	if err := c.Notify(msg); err != nil {
 		t.Fatalf("Notify: %v", err)
 	}
+}
+
+// serveRaw runs script on every connection the client opens to m, each in
+// its own goroutine, until the test ends. script owns and must close c.
+func serveRaw(t *testing.T, m *memnet, script func(c net.Conn)) {
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			c, err := m.Accept()
+			if err != nil {
+				return
+			}
+			wg.Go(func() { script(c) })
+		}
+	})
+	t.Cleanup(func() { m.Close(); wg.Wait() })
+}
+
+// writeThenClose writes response on a raw connection and closes it. It keeps
+// reading c in a separate goroutine meanwhile (harness rule 4: net.Pipe is
+// unbuffered, so a raw receiver must never stop reading while it writes).
+func writeThenClose(c net.Conn, response string) {
+	drained := make(chan struct{})
+	go func() { io.Copy(io.Discard, c); close(drained) }()
+	io.WriteString(c, response)
+	c.Close()
+	<-drained
+}
+
+// bodyOf returns the request body inside a receiver's respond function
+// (ServeHTTP re-attaches the body it already read).
+func bodyOf(r *http.Request) string { b, _ := io.ReadAll(r.Body); return string(b) }
+
+// always500 answers every request with 500.
+func always500() *receiver {
+	return &receiver{respond: func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusInternalServerError) }}
+}
+
+// failureMessages returns the handler payloads, sorted (no ordering contract).
+func failureMessages(fs []notifier.Failure) []string {
+	var out []string
+	for _, f := range fs {
+		out = append(out, string(f.Message()))
+	}
+	slices.Sort(out)
+	return out
+}
+
+// requestBodies returns the bodies the receiver saw, sorted.
+func requestBodies(reqs []recorded) []string {
+	var out []string
+	for _, r := range reqs {
+		out = append(out, string(r.Body))
+	}
+	slices.Sort(out)
+	return out
+}
+
+// isCategory2 reports whether a cause is a *TransportError (category 2) and
+// not a *HTTPStatusError (category 1), per the §4.2 matching contract.
+func isCategory2(cause error) bool {
+	var te *notifier.TransportError
+	var se *notifier.HTTPStatusError
+	return errors.As(cause, &te) && !errors.As(cause, &se)
 }
