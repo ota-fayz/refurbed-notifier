@@ -4,28 +4,28 @@
 
 **Blocked by:** 01 (Module scaffolding and CI), 02 (Toolchain spikes S1–S4)
 
-**Status:** ready-for-agent
+**Status:** completed
 
 **Spec:** `.scratch/notifier/spec.md` §4.1, §4.2, §4.4, §4.5, §4.6 (including step 2 and "Connection registry"), §4.7 (graceful path), §4.8, §5.3, §5.11
 
 ## Acceptance criteria
 
-- [ ] **LIB-F2**: Every request targets exactly the configured URL; 3xx responses are never followed (including malformed or absent `Location`). *Verified by:* Us `TestDelivery_TargetsConfiguredURL` (Request-URI, Host, no userinfo in the request line); Us `TestRedirect_NeverFollowed` (301/302/303/307/308 with valid absolute, relative, **malformed** (`http://[::1`, `%zz`), and absent `Location`: one request seen, no dial or request to the Location)
-- [ ] **LIB-F4**: Every request uses method `POST`. *Verified by:* Us `TestDelivery_MethodPOST`
-- [ ] **LIB-F5**: **Raw body** (D10): non-UTF-8 bytes, `\r\n`, NUL and the empty message arrive byte-identical. *Verified by:* Us `TestDelivery_RawBody` (non-UTF-8, `\r\n`, NUL, empty)
-- [ ] **LIB-P1**: **Snapshot** (D10): overwriting the caller's slice after Notify returns changes neither the sent body nor the handler payload. *Verified by:* Us `TestSnapshot_CallerMutation` (body and handler payload unchanged)
-- [ ] **LIB-P2**: **Content-Type** (D10): default `application/octet-stream`; a configured valid media type is sent unchanged. *Verified by:* Us `TestContentType`
-- [ ] **LIB-NIL2**: **nil vs empty, body** (D25): both produce a POST with an empty body: zero payload bytes at the receiver. `Content-Length: 0` or an empty chunked body are both accepted, and neither is required. *Verified by:* Us `TestNil_EmptyBody` (`HTTP1` subtest here; the `HTTP2` subtest lands with ticket 08's TLS harness) + U `TestNewAttemptRequest_OneShotBody`
-- [ ] **LIB-H2**: **Explicit no-op handler** (D13): construction succeeds and the client delivers normally. *Verified by:* Us `TestConfig_ExplicitNoopHandler`
-- [ ] **LIB-L2**: **Full drain** (D6): with a healthy receiver and a non-expiring context, Close returns only after every admitted message is delivered. *Verified by:* Us `TestClose_FullDrain`
-- [ ] **LIB-N5**: With per-request latency `d`, more than one request is in flight at once (parallel delivery). *Verified by:* Us `TestParallelDelivery` (more than 1 in flight; fake elapsed ≈ ⌈N/C⌉·d ≪ N·d)
+- [x] **LIB-F2**: Every request targets exactly the configured URL; 3xx responses are never followed (including malformed or absent `Location`). *Verified by:* Us `TestDelivery_TargetsConfiguredURL` (Request-URI, Host, no userinfo in the request line); Us `TestRedirect_NeverFollowed` (301/302/303/307/308 with valid absolute, relative, **malformed** (`http://[::1`, `%zz`), and absent `Location`: one request seen, no dial or request to the Location)
+- [x] **LIB-F4**: Every request uses method `POST`. *Verified by:* Us `TestDelivery_MethodPOST`
+- [x] **LIB-F5**: **Raw body** (D10): non-UTF-8 bytes, `\r\n`, NUL and the empty message arrive byte-identical. *Verified by:* Us `TestDelivery_RawBody` (non-UTF-8, `\r\n`, NUL, empty)
+- [x] **LIB-P1**: **Snapshot** (D10): overwriting the caller's slice after Notify returns changes neither the sent body nor the handler payload. *Verified by:* Us `TestSnapshot_CallerMutation` (body and handler payload unchanged)
+- [x] **LIB-P2**: **Content-Type** (D10): default `application/octet-stream`; a configured valid media type is sent unchanged. *Verified by:* Us `TestContentType`
+- [x] **LIB-NIL2**: **nil vs empty, body** (D25): both produce a POST with an empty body: zero payload bytes at the receiver. `Content-Length: 0` or an empty chunked body are both accepted, and neither is required. *Verified by:* Us `TestNil_EmptyBody` (`HTTP1` subtest here; the `HTTP2` subtest lands with ticket 08's TLS harness) + U `TestNewAttemptRequest_OneShotBody`
+- [x] **LIB-H2**: **Explicit no-op handler** (D13): construction succeeds and the client delivers normally. *Verified by:* Us `TestConfig_ExplicitNoopHandler`
+- [x] **LIB-L2**: **Full drain** (D6): with a healthy receiver and a non-expiring context, Close returns only after every admitted message is delivered. *Verified by:* Us `TestClose_FullDrain`
+- [x] **LIB-N5**: With per-request latency `d`, more than one request is in flight at once (parallel delivery). *Verified by:* Us `TestParallelDelivery` (more than 1 in flight; fake elapsed ≈ ⌈N/C⌉·d ≪ N·d)
 
 ## Done when
 
-- [ ] The in-memory receiver harness (§5.3) is reusable by later tickets and its bubbles exit cleanly.
-- [ ] The registry unit tests pass: `TestRegistry_RejectsDialsAfterClosing`, `TestTrackedConn_CloseIdempotentConcurrent`, `TestRegistry_SlotWaitHonoursAttemptDeadline`, `TestRegistry_SlotReleasedAfterUnderlyingClose`, `TestRegistry_ShutdownWaitsForAcceptedDialCalls`. `BenchmarkRegistry_DialClose`'s B/op is recorded against the ≤ 256 B estimate (spec §5.11).
-- [ ] `go vet`, `go test ./...` and `go test -race ./...` pass on Go 1.26 and 1.27.
-- [ ] Runtime code uses the standard library only.
+- [x] The in-memory receiver harness (§5.3) is reusable by later tickets and its bubbles exit cleanly.
+- [x] The registry unit tests pass: `TestRegistry_RejectsDialsAfterClosing`, `TestTrackedConn_CloseIdempotentConcurrent`, `TestRegistry_SlotWaitHonoursAttemptDeadline`, `TestRegistry_SlotReleasedAfterUnderlyingClose`, `TestRegistry_ShutdownWaitsForAcceptedDialCalls`. `BenchmarkRegistry_DialClose`'s B/op is recorded against the ≤ 256 B estimate (spec §5.11).
+- [x] `go vet`, `go test ./...` and `go test -race ./...` pass on Go 1.26 and 1.27.
+- [x] Runtime code uses the standard library only.
 
 ## Comments
 
@@ -111,4 +111,51 @@ One mutation was not caught: keeping the userinfo in the request URL. net/http n
   - Refused calls are never counted.
 - **Test:** `TestRegistry_ShutdownWaitsForAcceptedDialCalls`, with two subtests. It forces both orderings through an in-package `onDialStage` test hook, which is nil in production. Both subtests fail when the counter is removed from `checkDrained`.
 - **Spec:** §4.1 and §4.6 are updated to match.
+
+**2026-11-28: final review, CI green, ticket completed.**
+
+**Final review** (all production files, against spec §4.2–§4.8, the architecture, and ADR-0002/0003/0005/0011).
+
+The registry correction (`4adc888`) passes all ten points:
+1. `activeDialCalls` is incremented in the same critical section as the closing check.
+2. A single deferred call decrements it exactly once on every return path.
+3. `checkDrained` requires `activeDialCalls == 0`.
+4. `shutdown` can't return while an accepted call is still running or waiting for a slot.
+5. Open sockets + in-flight dials ≤ C.
+6. A slot is released only after the underlying `Close` returns.
+7. Shutdown is closing-first.
+8. No new goroutine, public API or dependency.
+9. `trackedConn.Close` runs once, under `sync.Once`.
+10. No double release or double decrement, and no lock cycle: `mu` is never held across a dial, a `Close`, a `cancel` or a wait.
+
+Issues found and fixed in `599e3c0`:
+- A base dialer returning `(nil, nil)` would have had a nil connection tracked, and its later `Close` would panic. It is now an error, and the slot is released. Regression test: `TestRegistry_NilConnFromDialerIsAnError`.
+- The stale placeholder sentence in `doc.go` was corrected.
+
+**Scope of tickets 04–09 is unchanged.** Code paths for their criteria already exist: full validation (04), failure classification (06, 07) and interruption (09). None of their criteria is checked off here. Each of those tickets still owns its tests, and any fix those tests turn up.
+
+**Commits:**
+- `77195c2`: documentation, spec revision 3;
+- `c4c955e`: implementation;
+- `4adc888`: `activeDialCalls` correction;
+- `599e3c0`: review fix.
+
+All are on origin/main.
+
+**Local verification** (Go 1.26.11 and 1.27.4, macOS arm64): all of these pass:
+- gofmt, vet, build, `go test ./...`;
+- `-race` × 5;
+- 50 repeated runs;
+- 50 race runs of the registry tests;
+- LANG-1/2/3.
+
+**Mutation evidence:** all 11 mutations are still caught. The one known blind spot is unchanged: userinfo in the request URL can't be seen at an HTTP/1 receiver.
+
+**Benchmark:** `BenchmarkRegistry_DialClose` is 168 B/op and 4 allocs/op.
+
+**CI:** GitHub Actions run #2 for `599e3c0`, https://github.com/ota-fayz/refurbed-notifier/actions/runs/46126768799. All four jobs succeeded, with all 15 steps green in each (gofmt, vet, build, test, race, LANG-1/2/3):
+- ubuntu-latest / Go 1.26.x
+- ubuntu-latest / Go 1.27.x
+- macos-latest / Go 1.26.x
+- macos-latest / Go 1.27.x
 
