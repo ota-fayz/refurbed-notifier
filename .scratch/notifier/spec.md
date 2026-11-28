@@ -202,11 +202,11 @@ Actors: **library caller** (a Go developer embedding the library), **operator** 
 | `config.go` | `Config`, exported defaults, unexported maximums and fixed limits, `resolvedConfig`, `validate(Config) (resolvedConfig, error)`. No goroutines, no long-lived allocations. |
 | `errors.go` | The sentinels, `HTTPStatusError`, `TransportError`, unexported `interruptedError`, `newTransportError`, `errNilContext`. |
 | `failure.go` | `ErrorHandler`, `Failure` and its accessors. |
-| `client.go` | `Client` struct, `New`, unexported `newClient(cfg, hooks)`, `Notify` (the admission ledger), built from two unexported steps: `reserve` (under `mu`) and `handoff` (copy, send, release). |
-| `worker.go` | Worker loop, attempt-start boundary, terminal-outcome accounting, last-worker finalisation. |
+| `client.go` | The `lifecycle` state type, the `Client` struct, `New`, unexported `newClient(cfg, hooks)`, `Notify` (the admission ledger), built from two unexported steps: `reserve` (under `mu`) and `handoff` (copy, send, release). |
+| `worker.go` | Worker loop, attempt-start boundary, terminal-outcome accounting, and the worker exit path `exit` (last-worker finalisation: fix the result, `finished`, `cancelLifetime`, registry `shutdown`, `close(done)`). |
 | `transport.go` | `newTransport(resolvedConfig, hooks, *connRegistry)` (the owned `*http.Transport`; **no `http.Client`**; its `DialContext` is the registry wrapper), the precomputed credential-free target URL and Basic `Authorization` value, `newAttemptRequest` (one-shot body, SD19), `attempt`, `drain`, classification. |
 | `registry.go` | _(Revision 3, F1 and OQ-8.)_ `connRegistry` (including the C-slot semaphore), `trackedConn`, `pendingDial`, `attemptCtxKey`, the wrapping `dialContext`, and `shutdown` (the closing-first closure sequence, §4.6). No goroutines. |
-| `shutdown.go` | Lifecycle state type, `Close`, `interrupt`, `finish`. |
+| `shutdown.go` | `Close` and `interrupt`. |
 | `hooks.go` | Unexported `hooks` struct (test seams, §4.8). Zero value means production behaviour. |
 | `export_test.go` | Exposes seams to the package's own tests only. |
 
@@ -652,9 +652,12 @@ type connRegistry struct {
     closingCh     chan struct{}             // closed together with closing = true; wakes slot waiters
     slots         chan struct{}             // capacity exactly C: one token per reservation or tracked conn
     conns         map[*trackedConn]struct{} // tracked live connections
-    dials         map[*pendingDial]struct{} // in-flight underlying dials (each holds a token)
-    drained       chan struct{}             // closed once, under mu, when closing && conns, dials, tokens == 0
+    dials         map[*pendingDial]struct{} // in-flight underlying base dials (each holds a token), for cancellation
+    drained       chan struct{}             // closed once, under mu, when closing && activeDialCalls, conns, dials, tokens == 0
     drainedClosed bool
+
+    activeDialCalls int             // DialContext invocations accepted while open and not yet returned
+    onDialStage     func(dialStage) // in-package test hook, nil in production (stageAccepted, stageReturning)
 }
 
 type pendingDial struct{ cancel context.CancelFunc } // registry-owned cancel for one in-flight dial
@@ -684,7 +687,11 @@ func (r *connRegistry) stats() (conns, dials, tokens int)   // under mu; tests o
 
 **The wrapped dial**, `dialContext(base)(ctx, network, addr)`:
 
-1. **Refuse early.** `mu.Lock()`. If `closing`, then `mu.Unlock()` and return `nil, errConnRegistryClosed` without calling `base`. Otherwise `mu.Unlock()`.
+1. **Refuse or accept.** `mu.Lock()`.
+   - If `closing`: `mu.Unlock()` and return `nil, errConnRegistryClosed` without calling `base`. A refused call is **never counted**.
+   - Otherwise `activeDialCalls++`, atomically with the closing check, then `mu.Unlock()`.
+   - From here on, **every return path decrements `activeDialCalls` exactly once**, under `mu`, and then calls `checkDrained()`. It is implemented as one deferred call.
+   - This closes the window in which an invocation that passed the closing check, but had not yet reserved a slot, was invisible to `shutdown` (correction 2026-11-28).
 2. **Acquire a slot.**
    - Fast path: a non-blocking send on `slots`.
    - Otherwise wait in `select` on:
@@ -733,12 +740,12 @@ func (r *connRegistry) stats() (conns, dials, tokens int)   // under mu; tests o
    3. otherwise call `tc.Close()` on each.
 
    Active connections close **abortively**: a raw socket close, with no TLS `close_notify`.
-6. **Wait until tracked connections, in-flight dials and tokens are all zero.** `mu.Lock()`, `checkDrained()`, `mu.Unlock()`, then `<-drained`.
+6. **Wait until accepted `DialContext` invocations, tracked connections, in-flight dials and tokens are all zero.** `mu.Lock()`, `checkDrained()`, `mu.Unlock()`, then `<-drained`.
    - Bounded: the production `net.Dialer` returns promptly once its context is cancelled, and TLS and proxy handshakes run on tracked connections, which step 5 closes.
    - A test hook that ignores its context delays this step until it returns.
 7. **Only then return.** §4.5 then closes `done`.
 
-`checkDrained()`, called with `mu` held: if `closing && !drainedClosed && len(conns) == 0 && len(dials) == 0 && len(slots) == 0`, then `close(drained)` and set `drainedClosed = true`.
+`checkDrained()`, called with `mu` held: if `closing && !drainedClosed && activeDialCalls == 0 && len(conns) == 0 && len(dials) == 0 && len(slots) == 0`, then `close(drained)` and set `drainedClosed = true`. It is called wherever one of those counts can reach zero: a token release, a connection's removal, an invocation's return, and shutdown step 6.
 
 **Why the bound is strict (OQ-8):**
 - **Tokens:** a buffered channel of capacity C never holds more than C tokens.
@@ -777,6 +784,8 @@ func (r *connRegistry) stats() (conns, dials, tokens int)   // under mu; tests o
 
 | Event | Point |
 | --- | --- |
+| A `DialContext` invocation is accepted | `activeDialCalls++` under `mu`, in the critical section that read `closing == false` (dial step 1) |
+| An accepted invocation has returned | `activeDialCalls--` under `mu`, its last action |
 | A dial is refused | `closing` read as true under `mu` (dial step 1 or step 3), or `closingCh` selected (step 2) |
 | A slot is reserved | the token send at dial step 2, confirmed at step 3 under `mu` |
 | Closing begins | `closing = true` under `mu` (shutdown step 1) |
@@ -788,10 +797,10 @@ func (r *connRegistry) stats() (conns, dials, tokens int)   // under mu; tests o
 **Invariants:**
 - **R1** Every connection the transport receives is tracked from the moment it is returned until its underlying `Close` has returned.
 - **R2** After closing begins, no underlying dial starts and no connection is registered. A dial already in flight has its connection closed before it releases its token.
-- **R3** `drained` is closed exactly once, under `mu`, when closing has begun and no connection, dial or token remains.
+- **R3** `drained` is closed exactly once, under `mu`, when closing has begun and no accepted invocation, connection, dial or token remains.
 - **R4** `mu` is never held across a dial, a `Close`, a `cancel` call, or a wait.
 - **R5** The registry starts no goroutine and uses no timer.
-- **R6** When `shutdown` returns, there are no tracked connections, no in-flight dials and no tokens, and every connection the registry ever tracked has had its underlying `Close` return.
+- **R6** When `shutdown` returns, there are no tracked connections, no in-flight dials and no tokens, every connection the registry ever tracked has had its underlying `Close` return, and **every `DialContext` invocation accepted while the registry was open has returned** (`activeDialCalls == 0`). That includes invocations paused before slot acquisition and slot waiters.
 - **R7** **Open sockets + in-flight dials ≤ C** at every instant, and a token is never released before its socket's underlying `Close` has returned.
 
 **Error behaviour (SD18).**
@@ -1881,6 +1890,19 @@ Commit `2d2a6dd` contains a superseded prototype: `notifier_test.go`, `cmd/notif
 - **Setup:** C slots are held by tracked connections. A dial is made through the wrapper with `context.WithoutCancel(withAttemptValue(attempt))`, where `attempt` has a 1 s deadline, just as net/http detaches it.
 - **Assert:** it returns `context.DeadlineExceeded` at exactly +1 s, and the base dialer was never called.
 
+**`TestRegistry_ShutdownWaitsForAcceptedDialCalls`** (Us, in-package; R3, R6; correction 2026-11-28; ticket 03):
+- **Mechanism:** the in-package `onDialStage` hook pauses an accepted invocation at an exact point, so the ordering is forced rather than left to scheduling.
+- **Subtest "paused before acquiring a slot":**
+  - **Setup:** an invocation is accepted (`activeDialCalls == 1`) and paused at `stageAccepted`. `shutdown` then starts.
+  - **Assert:** `shutdown` has **not** returned. After the pause is released, the invocation acquires a slot, sees `closing`, returns the token and an error matching `net.ErrClosed`, and never calls the base dialer. Only then does `shutdown` return.
+- **Subtest "blocked waiting for a slot":**
+  - **Setup:** C = 1 and the slot is held by a tracked connection. A second invocation waits in `acquire`, with the hook pausing at `stageReturning`.
+  - **Assert:** `shutdown` closes the tracked connection, and the woken waiter stops at `stageReturning`; `shutdown` has **not** returned. After release, the waiter returns an error matching `net.ErrClosed`, and `shutdown` returns.
+- **Both subtests then assert:**
+  - `activeDialCalls`, connections, pending dials and tokens are all zero;
+  - a new `DialContext` call is refused without reaching the base dialer and without being counted.
+- **Regression check:** with `activeDialCalls` removed from `checkDrained`, both subtests fail.
+
 **`TestRegistry_SlotReleasedAfterUnderlyingClose`** (Us, in-package; R7, SD16):
 - **Setup:** an underlying `Close` that blocks on a gate.
 - **Assert:**
@@ -1970,7 +1992,7 @@ Component abbreviations:
 | LIB-B6 | N-tr | — | 3xx body drained and closed; no follow-up; no leak | Us `TestRedirect_BodyClosedNoLeak` (dial count; bubble exits) |
 | LIB-B7 | N-tr | — | Trickle ends at about T; endless body ends after L; bounded; one outcome | Us `TestResponseBody_TrickleAndEndless` |
 | LIB-B8 | N-tr, N-err | errors | Body never stored in errors; scratch cleared | Us `TestNoBodyRetention` (canary string absent from `Error()`, `%+v`, `Failure`) + Us `TestAttempt_ClearsEntireDrainScratch` (§5.10) |
-| LIB-T1 | N-sd, N-tr, N-reg | `Close` | `CloseIdleConnections` after finished, then connection-registry closure: settle dials, close every tracked connection, registry empty before `done` (§4.6; rev. 3) | Us `TestClose_NoPooledConnections` (HTTP/1, TLS, HTTP/2 × idle, interrupted, timed-out, post-close drain; open conns == 0 and registry empty **when `Close` returns**; wait bound 0; CI on 1.26 and 1.27) + Us `TestClose_InterruptedHTTP2ClosesConnection` + S/Us `TestClose_ProxyPaths` + Us `TestClose_RegistryEmptyBeforeReturn` + in-package registry tests `TestRegistry_ShutdownRacesDialInProgress`, `TestRegistry_DialReturnsAfterClosing`, `TestRegistry_RejectsDialsAfterClosing`, Ur `TestTrackedConn_CloseIdempotentConcurrent`, `TestRegistry_ShutdownWakesSlotWaiters`, U+St `TestRegistry_NoGoroutineAdded` + Us `TestRetiredConnection_SlotLifetime` (§5.11) |
+| LIB-T1 | N-sd, N-tr, N-reg | `Close` | `CloseIdleConnections` after finished, then connection-registry closure: settle dials, close every tracked connection, registry empty before `done` (§4.6; rev. 3) | Us `TestClose_NoPooledConnections` (HTTP/1, TLS, HTTP/2 × idle, interrupted, timed-out, post-close drain; open conns == 0 and registry empty **when `Close` returns**; wait bound 0; CI on 1.26 and 1.27) + Us `TestClose_InterruptedHTTP2ClosesConnection` + S/Us `TestClose_ProxyPaths` + Us `TestClose_RegistryEmptyBeforeReturn` + in-package registry tests `TestRegistry_ShutdownRacesDialInProgress`, `TestRegistry_DialReturnsAfterClosing`, `TestRegistry_RejectsDialsAfterClosing`, Ur `TestTrackedConn_CloseIdempotentConcurrent`, `TestRegistry_ShutdownWaitsForAcceptedDialCalls`, `TestRegistry_ShutdownWakesSlotWaiters`, U+St `TestRegistry_NoGoroutineAdded` + Us `TestRetiredConnection_SlotLifetime` (§5.11) |
 
 ### Library: non-blocking, spikes, resources, ordering
 

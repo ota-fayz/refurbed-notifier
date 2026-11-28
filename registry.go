@@ -28,10 +28,27 @@ type connRegistry struct {
 	closingCh     chan struct{} // closed with closing = true; wakes slot waiters
 	slots         chan struct{} // capacity C: one token per in-flight dial or tracked conn
 	conns         map[*trackedConn]struct{}
-	dials         map[*pendingDial]struct{}
+	dials         map[*pendingDial]struct{} // underlying base dials, for cancellation
 	drained       chan struct{}
 	drainedClosed bool
+
+	// activeDialCalls counts DialContext invocations accepted while the
+	// registry was open and not yet returned, including those paused before
+	// or waiting for a slot. shutdown waits for it to reach zero.
+	activeDialCalls int
+
+	// onDialStage is an in-package test hook (nil in production), called
+	// outside mu at fixed points of an accepted invocation.
+	onDialStage func(dialStage)
 }
+
+// dialStage names the points at which onDialStage is called.
+type dialStage int
+
+const (
+	stageAccepted  dialStage = iota // counted, before slot acquisition
+	stageReturning                  // all work done, before the count is dropped
+)
 
 type pendingDial struct{ cancel context.CancelFunc }
 
@@ -62,7 +79,8 @@ func (r *connRegistry) releaseLocked() {
 // checkDrained closes drained once nothing is tracked, in flight or held.
 // Called with mu held.
 func (r *connRegistry) checkDrained() {
-	if r.closing && !r.drainedClosed && len(r.conns) == 0 && len(r.dials) == 0 && len(r.slots) == 0 {
+	if r.closing && !r.drainedClosed && r.activeDialCalls == 0 &&
+		len(r.conns) == 0 && len(r.dials) == 0 && len(r.slots) == 0 {
 		close(r.drained)
 		r.drainedClosed = true
 	}
@@ -72,11 +90,14 @@ func (r *connRegistry) checkDrained() {
 func (r *connRegistry) dialContext(base dialFunc) dialFunc {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		r.mu.Lock()
-		closing := r.closing
-		r.mu.Unlock()
-		if closing {
+		if r.closing { // refused at once, and never counted
+			r.mu.Unlock()
 			return nil, errConnRegistryClosed
 		}
+		r.activeDialCalls++ // accepted, atomically with the closing check
+		r.mu.Unlock()
+		defer r.dialCallReturned() // exactly once, on every return path
+		r.stage(stageAccepted)
 
 		if err := r.acquire(ctx); err != nil {
 			return nil, err
@@ -119,6 +140,21 @@ func (r *connRegistry) dialContext(base dialFunc) dialFunc {
 			return nil, errConnRegistryClosed
 		}
 		return nil, err
+	}
+}
+
+// dialCallReturned drops an accepted invocation from activeDialCalls.
+func (r *connRegistry) dialCallReturned() {
+	r.stage(stageReturning)
+	r.mu.Lock()
+	r.activeDialCalls--
+	r.checkDrained()
+	r.mu.Unlock()
+}
+
+func (r *connRegistry) stage(s dialStage) {
+	if r.onDialStage != nil {
+		r.onDialStage(s)
 	}
 }
 
@@ -194,7 +230,7 @@ func (r *connRegistry) shutdown(t *http.Transport) {
 	r.mu.Lock()
 	r.checkDrained()
 	r.mu.Unlock()
-	<-r.drained
+	<-r.drained // nothing tracked, dialling, holding a slot, or still inside DialContext
 }
 
 // stats reports tracked connections, in-flight dials and held tokens.

@@ -216,3 +216,124 @@ func BenchmarkRegistry_DialClose(b *testing.B) {
 		c.Close()
 	}
 }
+
+// pauseAt makes every accepted invocation that reaches stage s block until
+// release is closed. Set it before the invocations it should affect start.
+func pauseAt(r *connRegistry, s dialStage) (release func()) {
+	gate := make(chan struct{})
+	r.onDialStage = func(got dialStage) {
+		if got == s {
+			<-gate
+		}
+	}
+	var once sync.Once
+	return func() { once.Do(func() { close(gate) }) } // idempotent: also deferred
+}
+
+func activeDialCalls(r *connRegistry) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.activeDialCalls
+}
+
+// assertDrained checks the registry holds nothing at all after shutdown and
+// that a new DialContext call is refused without reaching the base dialer.
+func assertDrained(t *testing.T, r *connRegistry, dial dialFunc, d *fakeDialer) {
+	t.Helper()
+	if conns, dials, tokens := r.stats(); conns+dials+tokens != 0 {
+		t.Errorf("after shutdown: conns=%d dials=%d tokens=%d, want all zero", conns, dials, tokens)
+	}
+	if n := activeDialCalls(r); n != 0 {
+		t.Errorf("after shutdown: activeDialCalls=%d, want 0", n)
+	}
+	before := d.calls.Load()
+	if _, err := dial(context.Background(), "tcp", "receiver:80"); !errors.Is(err, net.ErrClosed) {
+		t.Errorf("dial after shutdown = %v, want net.ErrClosed", err)
+	}
+	if d.calls.Load() != before || activeDialCalls(r) != 0 {
+		t.Errorf("a refused dial reached the base dialer or was counted")
+	}
+}
+
+// Shutdown must not return while a DialContext invocation accepted while the
+// registry was open has not returned, wherever that invocation is paused.
+func TestRegistry_ShutdownWaitsForAcceptedDialCalls(t *testing.T) {
+	t.Run("paused before acquiring a slot", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r := newConnRegistry(1)
+			d := &fakeDialer{}
+			dial := r.dialContext(d.dial)
+			release := pauseAt(r, stageAccepted)
+			defer release() // a failing assertion must not leave the call paused
+
+			dialed := make(chan error, 1)
+			go func() { _, err := dial(context.Background(), "tcp", "receiver:80"); dialed <- err }()
+			synctest.Wait() // accepted (closing was false), paused before acquire
+			if n := activeDialCalls(r); n != 1 {
+				t.Fatalf("activeDialCalls = %d, want 1", n)
+			}
+
+			shutdownDone := make(chan struct{})
+			go func() { r.shutdown(&http.Transport{}); close(shutdownDone) }()
+			synctest.Wait()
+			select {
+			case <-shutdownDone:
+				t.Fatal("shutdown returned while an accepted DialContext call was still running")
+			default:
+			}
+
+			release() // resumes: acquires a slot, sees closing, gives it back
+			synctest.Wait()
+			<-shutdownDone
+			if err := <-dialed; !errors.Is(err, net.ErrClosed) {
+				t.Errorf("paused dial = %v, want net.ErrClosed", err)
+			}
+			if n := d.calls.Load(); n != 0 {
+				t.Errorf("base dialer called %d times, want 0", n)
+			}
+			assertDrained(t, r, dial, d)
+		})
+	})
+
+	t.Run("blocked waiting for a slot", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r := newConnRegistry(1)
+			holder := &fakeConn{}
+			d := &fakeDialer{next: func() *fakeConn { return holder }}
+			dial := r.dialContext(d.dial)
+			mustDial(t, dial) // holds the only slot
+
+			release := pauseAt(r, stageReturning)
+			defer release()
+			dialed := make(chan error, 1)
+			go func() { _, err := dial(context.Background(), "tcp", "receiver:80"); dialed <- err }()
+			synctest.Wait() // blocked in acquire: no free slot
+			if n := activeDialCalls(r); n != 1 {
+				t.Fatalf("activeDialCalls = %d, want 1", n)
+			}
+
+			shutdownDone := make(chan struct{})
+			go func() { r.shutdown(&http.Transport{}); close(shutdownDone) }()
+			synctest.Wait() // waiter woken by closingCh, now paused just before returning
+			select {
+			case <-shutdownDone:
+				t.Fatal("shutdown returned while the woken slot waiter had not returned")
+			default:
+			}
+			if holder.closes.Load() != 1 {
+				t.Errorf("shutdown did not close the tracked connection")
+			}
+
+			release()
+			synctest.Wait()
+			<-shutdownDone
+			if err := <-dialed; !errors.Is(err, net.ErrClosed) {
+				t.Errorf("slot waiter = %v, want net.ErrClosed", err)
+			}
+			if n := d.calls.Load(); n != 1 {
+				t.Errorf("base dialer called %d times, want 1 (only the holder)", n)
+			}
+			assertDrained(t, r, dial, d)
+		})
+	})
+}

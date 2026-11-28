@@ -23,7 +23,7 @@
 ## Done when
 
 - [ ] The in-memory receiver harness (§5.3) is reusable by later tickets and its bubbles exit cleanly.
-- [ ] The registry unit tests pass: `TestRegistry_RejectsDialsAfterClosing`, `TestTrackedConn_CloseIdempotentConcurrent`, `TestRegistry_SlotWaitHonoursAttemptDeadline`, `TestRegistry_SlotReleasedAfterUnderlyingClose`. `BenchmarkRegistry_DialClose`'s B/op is recorded against the ≤ 256 B estimate (spec §5.11).
+- [ ] The registry unit tests pass: `TestRegistry_RejectsDialsAfterClosing`, `TestTrackedConn_CloseIdempotentConcurrent`, `TestRegistry_SlotWaitHonoursAttemptDeadline`, `TestRegistry_SlotReleasedAfterUnderlyingClose`, `TestRegistry_ShutdownWaitsForAcceptedDialCalls`. `BenchmarkRegistry_DialClose`'s B/op is recorded against the ≤ 256 B estimate (spec §5.11).
 - [ ] `go vet`, `go test ./...` and `go test -race ./...` pass on Go 1.26 and 1.27.
 - [ ] Runtime code uses the standard library only.
 
@@ -102,3 +102,13 @@ One mutation was not caught: keeping the userinfo in the request URL. net/http n
 - **Kept, deliberately:**
   - the `trackedConn.Close` shape (spec §4.6);
   - the `errNoResponse` guard in `newTransportError`, which prevents a nil cause.
+
+**2026-11-28: registry shutdown-accounting correction** (from owner review).
+- **The bug:** a `DialContext` call that passed the closing check, but had not yet reserved a slot, was invisible to `shutdown`. `shutdown` could therefore return before that accepted call had settled. Slot waiters had the same gap.
+- **The fix:** a mutex-protected `activeDialCalls` counter.
+  - It is incremented in the same critical section as the closing check, and decremented exactly once on every return path.
+  - `drained` now also requires it to be zero.
+  - Refused calls are never counted.
+- **Test:** `TestRegistry_ShutdownWaitsForAcceptedDialCalls`, with two subtests. It forces both orderings through an in-package `onDialStage` test hook, which is nil in production. Both subtests fail when the counter is removed from `checkDrained`.
+- **Spec:** §4.1 and §4.6 are updated to match.
+
