@@ -65,17 +65,26 @@ func TestClose_ProxyPaths(t *testing.T) {
 	}
 	for _, pc := range proxyCases {
 		t.Run(pc.name, func(t *testing.T) {
-			cmd := exec.Command(os.Args[0], "-test.run=^TestClose_ProxyPaths$", "-test.count=1", "-test.v")
-			cmd.Env = append(withoutProxyVars(os.Environ()), proxyChildEnv+"="+pc.name, "NO_PROXY=")
+			env := []string{proxyChildEnv + "=" + pc.name, "NO_PROXY="}
 			for k, v := range pc.env {
-				cmd.Env = append(cmd.Env, k+"="+v)
+				env = append(env, k+"="+v)
 			}
+			cmd := reexecTest(context.Background(), "TestClose_ProxyPaths", env...)
 			out, err := cmd.CombinedOutput()
 			if err != nil || !strings.Contains(string(out), "--- PASS: TestClose_ProxyPaths") {
 				t.Errorf("child %s: %v\n%s", pc.name, err, out)
 			}
 		})
 	}
+}
+
+// reexecTest builds a command that re-executes this test binary to run only
+// the named test, with the inherited environment minus every proxy variable,
+// plus env (each "KEY=value").
+func reexecTest(ctx context.Context, name string, env ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+name+"$", "-test.count=1", "-test.v")
+	cmd.Env = append(withoutProxyVars(os.Environ()), env...)
+	return cmd
 }
 
 // withoutProxyVars drops every inherited proxy variable, in either case, and

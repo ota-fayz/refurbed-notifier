@@ -244,6 +244,20 @@ func serve(t *testing.T, m *memnet, h http.Handler) {
 	runServer(t, m, &http.Server{Handler: h}, false)
 }
 
+// newEnvHTTP is newEnv with options for the in-memory HTTP/1 server.
+func newEnvHTTP(t *testing.T, cfg notifier.Config, recv *receiver, srvConfig func(*http.Server)) *env {
+	t.Helper()
+	e := newEnvWith(t, cfg, func(m *memnet) {
+		srv := &http.Server{Handler: recv}
+		if srvConfig != nil {
+			srvConfig(srv)
+		}
+		runServer(t, m, srv, false)
+	})
+	e.recv = recv
+	return e
+}
+
 // runServer serves srv on m (over TLS when tlsOn; srv.TLSConfig must then be
 // complete) until the test ends.
 func runServer(t *testing.T, m *memnet, srv *http.Server, tlsOn bool) {
