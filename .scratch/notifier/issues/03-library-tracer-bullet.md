@@ -26,3 +26,79 @@
 - [ ] The registry unit tests pass: `TestRegistry_RejectsDialsAfterClosing`, `TestTrackedConn_CloseIdempotentConcurrent`, `TestRegistry_SlotWaitHonoursAttemptDeadline`, `TestRegistry_SlotReleasedAfterUnderlyingClose`. `BenchmarkRegistry_DialClose`'s B/op is recorded against the ≤ 256 B estimate (spec §5.11).
 - [ ] `go vet`, `go test ./...` and `go test -race ./...` pass on Go 1.26 and 1.27.
 - [ ] Runtime code uses the standard library only.
+
+## Comments
+
+**2026-11-28: implemented; local verification done; CI pending.**
+
+**Scope.** The library core is built as specified in spec §4.2–§4.8:
+- `config.go`: the full `validate` from §4.3;
+- `errors.go` and `failure.go`;
+- `client.go`: `Notify` as `reserve` then `handoff`;
+- `worker.go`;
+- `transport.go`: the transport settings table, `splitCredentials`, `attempt` with the SD20 attempt-context value, `newAttemptRequest`, `drain` and `classify`;
+- `registry.go`: the C-slot semaphore and the closing-first `shutdown`;
+- `shutdown.go`: the `Close` steps 1–6;
+- `hooks.go` and `export_test.go`.
+
+Code paths owned by later tickets exist now, but their tests do not:
+- validation details (04);
+- failure classification (06, 07);
+- interruption (09).
+
+**Tests.**
+
+| Criterion or check | Test |
+| --- | --- |
+| LIB-F4 | `TestDelivery_MethodPOST` |
+| LIB-F2 | `TestDelivery_TargetsConfiguredURL`, `TestRedirect_NeverFollowed` (25 cases) |
+| LIB-F5 | `TestDelivery_RawBody` |
+| LIB-P1 | `TestSnapshot_CallerMutation` |
+| LIB-P2 | `TestContentType` (default, configured, and invalid rejected) |
+| LIB-NIL2 | `TestNil_EmptyBody/HTTP1` (both nil and empty sent as an empty chunked body) and `TestNewAttemptRequest_OneShotBody` |
+| LIB-H2 | `TestConfig_ExplicitNoopHandler` |
+| LIB-L2 | `TestClose_FullDrain` |
+| LIB-N5 | `TestParallelDelivery` |
+| Registry | `TestRegistry_RejectsDialsAfterClosing`, `TestTrackedConn_CloseIdempotentConcurrent`, `TestRegistry_SlotWaitHonoursAttemptDeadline`, `TestRegistry_SlotReleasedAfterUnderlyingClose` |
+
+- Every graceful close is checked with `assertClosedClean`: zero registry entries and zero open in-memory connections.
+- The `HTTP2` subtest of `TestNil_EmptyBody` lands with ticket 08.
+
+**Benchmark.** `BenchmarkRegistry_DialClose`: **168 B/op, 4 allocs/op** on both Go 1.26.11 and 1.27.4 (macOS arm64). That is within the ≤ 256 B-per-entry estimate (ADR-0006, AD6 §7).
+
+**Local verification.** On Go 1.26.11 and 1.27.4, all of these pass:
+- gofmt, `go vet`, build, `go test ./...`;
+- `go test -race` (3 runs);
+- 20 repeated plain runs;
+- LANG-1/2/3.
+
+CI (four cells) has not run yet.
+
+**Mutation check** (temporary edits, all restored). Each of these made its test fail:
+- removing the snapshot copy;
+- setting `GetBody`;
+- using `NoBody` for empty messages;
+- releasing the slot before the underlying `Close`;
+- a slot wait that ignores the attempt context;
+- a configured Content-Type that is ignored;
+- a single worker;
+- a wrong Basic value;
+- `Close` returning when the first worker exits. `TestClose_FullDrain` was strengthened, with one slow message, to catch this.
+
+One mutation was not caught: keeping the userinfo in the request URL. net/http never writes userinfo onto the HTTP/1 wire, so no receiver can see it. The credential-free URL is defence in depth (SD12). Credentials in error text are covered by EXE-C2's tests in tickets 08 and 15.
+
+**Code review** (standards and spec axes): no hard violation and no behavioural contradiction of the spec.
+- **Fixed:**
+  - the glossary wording;
+  - `cmp.Or` instead of a local helper;
+  - a shared slot-release helper;
+  - the `dialFunc` hook type;
+  - clearer harness names;
+  - shared harness wiring and an `onlyRequest` helper;
+  - the `assertClosedClean` helper;
+  - the dial-refusal mode in the harness (spec §5.3);
+  - the credential precomputation moved to `transport.go` (spec §4.1);
+  - one snapshot allocation in `shutdown`.
+- **Kept, deliberately:**
+  - the `trackedConn.Close` shape (spec §4.6);
+  - the `errNoResponse` guard in `newTransportError`, which prevents a nil cause.

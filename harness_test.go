@@ -1,0 +1,272 @@
+package notifier_test
+
+// In-memory receiver harness (spec §5.3). Every connection the client dials
+// through the dialContext hook is one end of a net.Pipe; the other end is
+// handed to an in-memory listener served by an http.Server or by a raw
+// script. Everything runs inside a testing/synctest bubble.
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"slices"
+	"sync"
+	"syscall"
+	"testing"
+
+	notifier "github.com/ota-fayz/refurbed-notifier"
+)
+
+const testURL = "http://localhost/notify"
+
+// memnet is an in-memory network and listener.
+type memnet struct {
+	mu                sync.Mutex
+	open, peak, total int
+	addrs             []string
+	refuse            bool // scripted: dials fail with ECONNREFUSED
+	conns             chan net.Conn
+	done              chan struct{}
+	closeOnce         sync.Once
+}
+
+func newMemnet() *memnet {
+	return &memnet{conns: make(chan net.Conn), done: make(chan struct{})}
+}
+
+// DialContext is installed as the client's dialContext hook.
+func (m *memnet) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	m.mu.Lock()
+	refuse := m.refuse
+	m.mu.Unlock()
+	if refuse {
+		return nil, &net.OpError{Op: "dial", Net: network, Err: syscall.ECONNREFUSED}
+	}
+	c, s := net.Pipe()
+	select {
+	case m.conns <- s:
+	case <-m.done:
+		c.Close()
+		s.Close()
+		return nil, errors.New("memnet: closed")
+	case <-ctx.Done():
+		c.Close()
+		s.Close()
+		return nil, ctx.Err()
+	}
+	m.mu.Lock()
+	m.open++
+	m.total++
+	m.peak = max(m.peak, m.open)
+	m.addrs = append(m.addrs, addr)
+	m.mu.Unlock()
+	return &memConn{Conn: c, m: m}, nil
+}
+
+// Refuse scripts every later dial to fail as "connection refused".
+func (m *memnet) Refuse(on bool) { m.mu.Lock(); m.refuse = on; m.mu.Unlock() }
+
+func (m *memnet) Open() int  { m.mu.Lock(); defer m.mu.Unlock(); return m.open }
+func (m *memnet) Total() int { m.mu.Lock(); defer m.mu.Unlock(); return m.total }
+func (m *memnet) Addrs() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.addrs)
+}
+
+func (m *memnet) Accept() (net.Conn, error) {
+	select {
+	case c := <-m.conns:
+		return c, nil
+	case <-m.done:
+		return nil, net.ErrClosed
+	}
+}
+func (m *memnet) Close() error   { m.closeOnce.Do(func() { close(m.done) }); return nil }
+func (m *memnet) Addr() net.Addr { return memAddr{} }
+
+type memAddr struct{}
+
+func (memAddr) Network() string { return "memnet" }
+func (memAddr) String() string  { return "localhost:0" }
+
+type memConn struct {
+	net.Conn
+	m    *memnet
+	once sync.Once
+}
+
+func (c *memConn) Close() error {
+	c.once.Do(func() {
+		c.m.mu.Lock()
+		c.m.open--
+		c.m.mu.Unlock()
+	})
+	return c.Conn.Close()
+}
+
+// recorded is one request as the receiver saw it.
+type recorded struct {
+	Method, RequestURI, Host string
+	Header                   http.Header
+	Body                     []byte
+}
+
+// receiver is an http.Server on a memnet that records every request and
+// tracks how many are in flight at once.
+type receiver struct {
+	mu          sync.Mutex
+	reqs        []recorded
+	inFlight    int
+	maxInFlight int
+	respond     func(w http.ResponseWriter, r *http.Request) // nil: 200, empty body
+}
+
+func (rv *receiver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body) // harness rule 2: consume the body first
+	rv.mu.Lock()
+	rv.reqs = append(rv.reqs, recorded{r.Method, r.RequestURI, r.Host, r.Header.Clone(), body})
+	rv.inFlight++
+	rv.maxInFlight = max(rv.maxInFlight, rv.inFlight)
+	respond := rv.respond
+	rv.mu.Unlock()
+	defer func() {
+		rv.mu.Lock()
+		rv.inFlight--
+		rv.mu.Unlock()
+	}()
+	if respond != nil {
+		respond(w, r)
+	}
+}
+
+func (rv *receiver) Requests() []recorded {
+	rv.mu.Lock()
+	defer rv.mu.Unlock()
+	return slices.Clone(rv.reqs)
+}
+
+func (rv *receiver) MaxInFlight() int { rv.mu.Lock(); defer rv.mu.Unlock(); return rv.maxInFlight }
+
+// serve runs h on m until the test ends.
+func serve(t *testing.T, m *memnet, h http.Handler) {
+	t.Helper()
+	srv := &http.Server{Handler: h}
+	errc := make(chan error, 1)
+	go func() { errc <- srv.Serve(m) }()
+	t.Cleanup(func() {
+		srv.Close()
+		m.Close()
+		if err := <-errc; !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("Serve returned %v", err)
+		}
+	})
+}
+
+// outcomes counts terminal outcomes through the onOutcome hook.
+type outcomes struct {
+	mu sync.Mutex
+	n  map[notifier.Outcome]int
+}
+
+func (o *outcomes) record(k notifier.Outcome) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.n == nil {
+		o.n = map[notifier.Outcome]int{}
+	}
+	o.n[k]++
+}
+
+func (o *outcomes) Count(k notifier.Outcome) int { o.mu.Lock(); defer o.mu.Unlock(); return o.n[k] }
+
+// failures collects handler calls.
+type failures struct {
+	mu sync.Mutex
+	fs []notifier.Failure
+}
+
+func (f *failures) handle(x notifier.Failure) { f.mu.Lock(); f.fs = append(f.fs, x); f.mu.Unlock() }
+func (f *failures) All() []notifier.Failure {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.fs)
+}
+
+// env is a client wired to an in-memory receiver.
+type env struct {
+	net      *memnet
+	recv     *receiver // nil when a raw receiver serves net
+	client   *notifier.Client
+	outcomes *outcomes
+	failed   *failures // handler calls
+}
+
+// newEnv builds a client on a memnet served by recv through an http.Server.
+// cfg.URL and cfg.ErrorHandler default to testURL and a recording handler.
+func newEnv(t *testing.T, cfg notifier.Config, recv *receiver) *env {
+	t.Helper()
+	e := newEnvWith(t, cfg, func(m *memnet) { serve(t, m, recv) })
+	e.recv = recv
+	return e
+}
+
+// newEnvWith is newEnv with any receiver: serveFn starts it on the memnet.
+func newEnvWith(t *testing.T, cfg notifier.Config, serveFn func(*memnet)) *env {
+	t.Helper()
+	e := &env{net: newMemnet(), outcomes: &outcomes{}, failed: &failures{}}
+	serveFn(e.net)
+	if cfg.URL == "" {
+		cfg.URL = testURL
+	}
+	if cfg.ErrorHandler == nil {
+		cfg.ErrorHandler = e.failed.handle
+	}
+	c, err := notifier.NewWithHooks(cfg, notifier.Hooks{DialContext: e.net.DialContext, OnOutcome: e.outcomes.record})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	e.client = c
+	return e
+}
+
+// closeClient closes the client with a non-expiring context, expects nil,
+// and asserts that nothing survives.
+func (e *env) closeClient(t *testing.T) {
+	t.Helper()
+	if err := e.client.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	assertClosedClean(t, e.client, e.net)
+}
+
+// assertClosedClean is called right after Close returns (spec §5.11): the
+// registry holds nothing and no in-memory connection is open.
+func assertClosedClean(t *testing.T, c *notifier.Client, m *memnet) {
+	t.Helper()
+	if conns, dials, tokens := c.RegistryStats(); conns+dials+tokens != 0 {
+		t.Errorf("registry after Close = (%d, %d, %d), want (0, 0, 0)", conns, dials, tokens)
+	}
+	if open := m.Open(); open != 0 {
+		t.Errorf("open connections after Close = %d, want 0", open)
+	}
+}
+
+// onlyRequest returns the single request the receiver saw.
+func onlyRequest(t *testing.T, e *env) recorded {
+	t.Helper()
+	reqs := e.recv.Requests()
+	if len(reqs) != 1 {
+		t.Fatalf("receiver saw %d requests, want 1", len(reqs))
+	}
+	return reqs[0]
+}
+
+func mustNotify(t *testing.T, c *notifier.Client, msg []byte) {
+	t.Helper()
+	if err := c.Notify(msg); err != nil {
+		t.Fatalf("Notify: %v", err)
+	}
+}
