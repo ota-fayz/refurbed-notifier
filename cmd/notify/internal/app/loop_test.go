@@ -68,6 +68,9 @@ type fakeNotifier struct {
 	// drain is how long Close takes to drain when its context is not
 	// cancelled first; 0 returns at once.
 	drain time.Duration
+	// windDown is how long Close still takes to return once its context is
+	// cancelled, as the library's does while it closes connections.
+	windDown time.Duration
 
 	mu                sync.Mutex
 	calls             []call
@@ -103,13 +106,13 @@ func (f *fakeNotifier) Notify(m []byte) error {
 }
 
 // Close drains for f.drain of fake time, or until ctx is done: it then
-// returns an error matching notifier.ErrInterrupted and ctx's cause, as the
-// library's Close does.
+// takes f.windDown more and returns an error matching
+// notifier.ErrInterrupted and ctx's cause, as the library's Close does.
 func (f *fakeNotifier) Close(ctx context.Context) error {
 	f.mu.Lock()
 	f.closes++
 	f.closedAt = time.Since(f.start)
-	drain := f.drain
+	drain, windDown := f.drain, f.windDown
 	f.mu.Unlock()
 
 	var err error
@@ -120,6 +123,7 @@ func (f *fakeNotifier) Close(ctx context.Context) error {
 		case <-t.C:
 		case <-ctx.Done():
 			err = fmt.Errorf("%w: %w", notifier.ErrInterrupted, context.Cause(ctx))
+			time.Sleep(windDown)
 		}
 	}
 	f.mu.Lock()

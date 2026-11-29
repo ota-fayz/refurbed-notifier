@@ -65,6 +65,8 @@ type loopOptions struct {
 	grace  time.Duration
 	script script
 	drain  time.Duration // how long Close drains when not interrupted
+	// windDown is how long Close takes to return once interrupted.
+	windDown time.Duration
 }
 
 // startSigLoop starts Run on a pipe with the fake Notifier, the real
@@ -74,7 +76,7 @@ func startSigLoop(t *testing.T, o loopOptions) *sigLoop {
 	t.Helper()
 	pr, pw := io.Pipe()
 	r := &sigLoop{t: t, start: time.Now(), fake: newFakeNotifier(o.script), pw: pw, sig: make(chan os.Signal, 2), ended: make(chan struct{})}
-	r.fake.drain = o.drain
+	r.fake.drain, r.fake.windDown = o.drain, o.windDown
 	r.rep = report.New(&r.out)
 	r.rep.Start()
 	go func() {
@@ -327,4 +329,37 @@ func TestLoop_SignalAfterEOF(t *testing.T) {
 			assertExit(t, res, s.exit)
 		})
 	})
+}
+
+// EXE-S2, EXE-G2, EXE-G3 (D18, D24): with a long grace period, a second
+// signal of either kind interrupts the drain at once, well before G. A third
+// of either kind arrives while the interrupted Close is still returning and
+// changes nothing: the cause stays "second signal" and the first signal
+// still decides the status.
+func TestLoop_SecondSignalEscalates(t *testing.T) {
+	for _, first := range shutdownSignals {
+		for _, second := range shutdownSignals {
+			for _, third := range shutdownSignals {
+				t.Run(first.name+"-"+second.name+"-"+third.name, func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						r := startSigLoop(t, loopOptions{grace: 10 * I, script: perTick(1), drain: 100 * I, windDown: I})
+						r.write("a", "b")
+						r.at(fracI(1.5)) // a admitted at I; b pending
+						r.sig <- first.sig
+						r.at(fracI(2.5))
+						r.sig <- second.sig // Close's context is cancelled now; Close returns at 3.5I
+						r.at(3 * I)
+						r.sig <- third.sig
+						r.at(5 * I)
+						res, stderr := r.finish()
+
+						r.assertOneClose(fracI(1.5), fracI(3.5)) // well before the grace period's end at 11.5I
+						assertStderrLines(t, stderr, []string{"notify: shutdown signal: 1 pending line(s) not submitted"},
+							"delivered=1", "not_submitted=1", "shutdown="+first.name, `drain=interrupted cause="second signal"`)
+						assertExit(t, res, first.exit)
+					})
+				})
+			}
+		}
+	}
 }
