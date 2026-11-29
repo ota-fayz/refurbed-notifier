@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	notifier "github.com/ota-fayz/refurbed-notifier"
 	"github.com/ota-fayz/refurbed-notifier/cmd/notify/internal/report"
 )
 
@@ -17,35 +19,97 @@ import (
 type call struct {
 	at  time.Duration // fake time since the loop started
 	msg string
+	err error // what Notify returned
 }
 
-// fakeNotifier records every Notify call with its fake time and accepts it.
+func (c call) String() string {
+	if c.err != nil {
+		return fmt.Sprintf("%v %q→%v", c.at, c.msg, c.err)
+	}
+	return fmt.Sprintf("%v %q", c.at, c.msg)
+}
+
+// step is what fakeNotifier does for one Notify call: sleep for a fake
+// duration (a slow call), then return err.
+type step struct {
+	sleep time.Duration
+	err   error
+}
+
+// script decides each Notify call's step from the message, how many times
+// that message was tried before, and the fake time of the call. A nil script
+// admits every call at once.
+type script func(msg string, attempt int, at time.Duration) step
+
+// perMessage scripts the attempts of individual messages; attempts beyond
+// the list, and other messages, are admitted at once.
+func perMessage(steps map[string][]step) script {
+	return func(msg string, attempt int, _ time.Duration) step {
+		if s := steps[msg]; attempt < len(s) {
+			return s[attempt]
+		}
+		return step{}
+	}
+}
+
+// maxCalls bounds a scripted run: after this many calls the fake admits
+// everything, so a loop that retries without end still drains and the test
+// fails on its call list instead of hanging.
+const maxCalls = 1000
+
+// fakeNotifier records every Notify call with its fake time and result, and
+// how many calls were in progress at once. The fake time identifies the
+// tick: a tick's calls share its start time, except after a slow call.
 type fakeNotifier struct {
 	start  time.Time
-	mu     sync.Mutex
-	calls  []call
-	closes int
+	script script
+
+	mu                sync.Mutex
+	calls             []call
+	attempts          map[string]int
+	active, maxActive int
+	closes            int
+	closedAt          time.Duration
+}
+
+func newFakeNotifier(s script) *fakeNotifier {
+	return &fakeNotifier{start: time.Now(), script: s, attempts: map[string]int{}}
 }
 
 func (f *fakeNotifier) Notify(m []byte) error {
+	msg, at := string(m), time.Since(f.start)
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.calls = append(f.calls, call{time.Since(f.start), string(m)})
-	return nil
+	var st step
+	if f.script != nil && len(f.calls) < maxCalls {
+		st = f.script(msg, f.attempts[msg], at)
+	}
+	f.attempts[msg]++
+	f.calls = append(f.calls, call{at, msg, st.err})
+	f.active++
+	f.maxActive = max(f.maxActive, f.active)
+	f.mu.Unlock()
+
+	time.Sleep(st.sleep)
+	f.mu.Lock()
+	f.active--
+	f.mu.Unlock()
+	return st.err
 }
 
 func (f *fakeNotifier) Close(ctx context.Context) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.closes++
+	f.closedAt = time.Since(f.start)
 	return nil
 }
 
-// Closes returns how many times Close was called.
-func (f *fakeNotifier) Closes() int {
+// Closes returns how many times Close was called, and the fake time of the
+// last call.
+func (f *fakeNotifier) Closes() (n int, at time.Duration) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.closes
+	return f.closes, f.closedAt
 }
 
 func (f *fakeNotifier) Calls() []call {
@@ -54,34 +118,120 @@ func (f *fakeNotifier) Calls() []call {
 	return slices.Clone(f.calls)
 }
 
+// MaxActive returns the most Notify calls that were ever in progress at once.
+func (f *fakeNotifier) MaxActive() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.maxActive
+}
+
+// perTick scripts a library whose queue takes k messages per tick: calls at
+// one fake instant are admitted until k were, then refused with queue full.
+func perTick(k int) script {
+	at, n := time.Duration(-1), 0
+	return func(_ string, _ int, now time.Duration) step {
+		if now != at {
+			at, n = now, 0
+		}
+		if n == k {
+			return step{err: notifier.ErrQueueFull}
+		}
+		n++
+		return step{}
+	}
+}
+
 // noDiagnostics is a Diagnostics with no delivery failures.
 type noDiagnostics struct{}
 
 func (noDiagnostics) Offer(report.Record)                   {}
 func (noDiagnostics) DeliveryCounts() report.DeliveryCounts { return report.DeliveryCounts{} }
 
-// startLoop starts app.Run on a pipe in the current bubble. write sends one
-// line; finish closes stdin and returns Run's result (once; a cleanup calls
-// it too).
-func startLoop(t *testing.T, interval time.Duration) (fake *fakeNotifier, write func(string), finish func() Result) {
+// loopRun is app.Run running on a pipe in the current bubble.
+type loopRun struct {
+	t     *testing.T
+	start time.Time // the loop's start: ticks are at start + k·I
+	fake  *fakeNotifier
+	pw    *io.PipeWriter
+	ended chan struct{} // closed when Run has returned
+	res   Result
+	// finish ends the input and returns Run's result. It runs once; a
+	// cleanup calls it too, so the bubble ends cleanly after a Fatalf.
+	finish func() Result
+}
+
+func startLoop(t *testing.T, interval time.Duration, s script) *loopRun {
 	t.Helper()
-	fake = &fakeNotifier{start: time.Now()}
 	pr, pw := io.Pipe()
-	done := make(chan Result, 1)
+	r := &loopRun{t: t, start: time.Now(), fake: newFakeNotifier(s), pw: pw, ended: make(chan struct{})}
 	go func() {
-		done <- Run(Deps{Notifier: fake, Diagnostics: noDiagnostics{}, Input: pr, Interval: interval, MaxLine: 1024})
+		r.res = Run(Deps{Notifier: r.fake, Diagnostics: noDiagnostics{}, Input: pr, Interval: interval, MaxLine: 1024})
+		close(r.ended)
 	}()
-	write = func(line string) {
-		if _, err := io.WriteString(pw, line+"\n"); err != nil {
-			t.Errorf("write: %v", err)
-		}
-	}
-	finish = sync.OnceValue(func() Result {
-		pw.Close() // EOF: the loop closes the client and returns
-		return <-done
+	r.finish = sync.OnceValue(func() Result {
+		r.eof()
+		<-r.ended
+		return r.res
 	})
-	t.Cleanup(func() { finish() }) // also after a Fatalf, so the bubble ends cleanly
-	return fake, write, finish
+	t.Cleanup(func() { r.finish() })
+	return r
+}
+
+// write sends lines to the input in one write.
+func (r *loopRun) write(lines ...string) {
+	if _, err := io.WriteString(r.pw, strings.Join(lines, "\n")+"\n"); err != nil {
+		r.t.Errorf("write: %v", err)
+	}
+}
+
+// eof ends the input.
+func (r *loopRun) eof() { r.pw.Close() }
+
+// sleepUntil sleeps until fake time at since the loop started.
+func (r *loopRun) sleepUntil(at time.Duration) { time.Sleep(at - time.Since(r.start)) }
+
+// assertClosedOnceAt fails unless Run has returned and Close was called
+// exactly once, at fake time at.
+func (r *loopRun) assertClosedOnceAt(at time.Duration) {
+	r.t.Helper()
+	if !r.returned() {
+		r.t.Errorf("Run had not returned at %v", time.Since(r.start))
+	}
+	if n, last := r.fake.Closes(); n != 1 || last != at {
+		r.t.Errorf("Close called %d times, last at %v; want once at %v", n, last, at)
+	}
+}
+
+// returned reports whether Run has returned.
+func (r *loopRun) returned() bool {
+	select {
+	case <-r.ended:
+		return true
+	default:
+		return false
+	}
+}
+
+const I = time.Second // the tick interval in the loop tests
+
+// fracI is f·I.
+func fracI(f float64) time.Duration { return time.Duration(f * float64(I)) }
+
+// lines returns n distinct lines with the given prefix.
+func lines(prefix string, n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = fmt.Sprintf("%s%02d", prefix, i)
+	}
+	return out
+}
+
+// assertCalls fails unless the loop made exactly the wanted Notify calls.
+func assertCalls(t *testing.T, got, want []call) {
+	t.Helper()
+	if !slices.Equal(got, want) {
+		t.Errorf("Notify calls:\n got %v\nwant %v", got, want)
+	}
 }
 
 // EXE-T1 (D22): with lines available at once, no Notify happens before
@@ -89,33 +239,32 @@ func startLoop(t *testing.T, interval time.Duration) (fake *fakeNotifier, write 
 // at start + k·I.
 func TestLoop_FirstTickAtStartPlusI(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		const I = time.Second
-		fake, write, finish := startLoop(t, I)
+		r := startLoop(t, I, nil)
 		for i := range 3 {
-			write(fmt.Sprintf("early-%d", i))
+			r.write(fmt.Sprintf("early-%d", i))
 		}
 		time.Sleep(I - time.Millisecond)
 		synctest.Wait()
-		if c := fake.Calls(); len(c) != 0 {
+		if c := r.fake.Calls(); len(c) != 0 {
 			t.Fatalf("Notify called before start + I: %v", c)
 		}
 		time.Sleep(time.Millisecond)
 		synctest.Wait()
-		want := []call{{I, "early-0"}, {I, "early-1"}, {I, "early-2"}}
-		if c := fake.Calls(); !slices.Equal(c, want) {
+		want := []call{{I, "early-0", nil}, {I, "early-1", nil}, {I, "early-2", nil}}
+		if c := r.fake.Calls(); !slices.Equal(c, want) {
 			t.Fatalf("calls %v, want %v", c, want)
 		}
 		time.Sleep(I / 2)
-		write("later")
+		r.write("later")
 		time.Sleep(I / 2)
 		synctest.Wait()
-		if c := fake.Calls(); len(c) != 4 || c[3] != (call{2 * I, "later"}) {
+		if c := r.fake.Calls(); len(c) != 4 || c[3] != (call{2 * I, "later", nil}) {
 			t.Errorf("calls %v, want the later line at start + 2I", c)
 		}
-		if r := finish(); r.ExitCode != 0 {
-			t.Errorf("exit code %d, want 0", r.ExitCode)
+		if res := r.finish(); res.ExitCode != 0 {
+			t.Errorf("exit code %d, want 0", res.ExitCode)
 		}
-		if n := fake.Closes(); n != 1 {
+		if n, _ := r.fake.Closes(); n != 1 {
 			t.Errorf("Close called %d times, want exactly once after EOF", n)
 		}
 	})
@@ -125,8 +274,7 @@ func TestLoop_FirstTickAtStartPlusI(t *testing.T) {
 // the next tick boundary, one Notify call per line, in input order.
 func TestLoop_SubmitsOnlyAtTicks(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		const I = time.Second
-		fake, write, finish := startLoop(t, I)
+		r := startLoop(t, I, nil)
 		writes := []struct {
 			at   time.Duration
 			line string
@@ -144,11 +292,11 @@ func TestLoop_SubmitsOnlyAtTicks(t *testing.T) {
 			time.Sleep(w.at - elapsed)
 			elapsed = w.at
 			synctest.Wait() // a tick due now runs first
-			write(w.line)
+			r.write(w.line)
 		}
 		time.Sleep(7*I - elapsed)
 		synctest.Wait()
-		calls := fake.Calls()
+		calls := r.fake.Calls()
 		if len(calls) != len(writes) {
 			t.Fatalf("%d Notify calls %v, want one per line (%d)", len(calls), calls, len(writes))
 		}
@@ -160,10 +308,10 @@ func TestLoop_SubmitsOnlyAtTicks(t *testing.T) {
 				t.Errorf("call %d = %q at %v, want %q at %v", i, c.msg, c.at, writes[i].line, writes[i].tick)
 			}
 		}
-		if r := finish(); r.ExitCode != 0 {
-			t.Errorf("exit code %d, want 0", r.ExitCode)
+		if res := r.finish(); res.ExitCode != 0 {
+			t.Errorf("exit code %d, want 0", res.ExitCode)
 		}
-		if n := fake.Closes(); n != 1 {
+		if n, _ := r.fake.Closes(); n != 1 {
 			t.Errorf("Close called %d times, want exactly once after EOF", n)
 		}
 	})
