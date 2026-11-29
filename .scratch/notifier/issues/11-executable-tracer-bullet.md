@@ -112,7 +112,7 @@ One Spec finding was a misreading: the transport detail line already renders as 
 - `Finalize` returning `Stats` (13);
 - the `append`-free, capacity-bounded `acc` (14).
 
-**Open spec question, for the owner before ticket 16.** §4.1's dependency table lets `app` use only `ErrQueueFull`, `ErrClosed` and `ErrMessageTooLarge`, but §4.13 `finish` step 3 needs `errors.Is(closeErr, notifier.ErrInterrupted)`. `TestImports_PublicAPIOnly` follows §4.1 for now. Ticket 16 will need §4.1 to list `ErrInterrupted`, and the test to allow it.
+**Open spec question, for the owner before ticket 16** (resolved 2026-11-29; see the design clarification below). §4.1's dependency table lets `app` use only `ErrQueueFull`, `ErrClosed` and `ErrMessageTooLarge`, but §4.13 `finish` step 3 needs `errors.Is(closeErr, notifier.ErrInterrupted)`. `TestImports_PublicAPIOnly` follows §4.1 for now. Ticket 16 will need §4.1 to list `ErrInterrupted`, and the test to allow it.
 
 **2026-11-29: CI green; ticket completed.**
 - Commit on origin/main: `ed18a81`, "Build the executable tracer bullet: notify --url U < file (ticket 11)".
@@ -126,4 +126,19 @@ One Spec finding was a misreading: the transport detail line already renders as 
   - all 7 acceptance criteria: EXE-F1, EXE-F2, EXE-F3, EXE-F4, EXE-T1, EXE-E1, EXE-X1;
   - all 3 Done-when items.
 - The local verification and the mutation results above are unchanged. That includes the two surviving equivalent mutations: the first tick at exactly `start`, and relative ticks, whose overrun coverage is EXE-T2/T3 in ticket 12.
-- The §4.1 / §4.13 `ErrInterrupted` question above is still open, for the owner before ticket 16.
+
+**2026-11-29: design clarification. The `ErrInterrupted` dependency question is resolved; the ticket stays completed.** The owner approved the decision below. It is a documentation change only: no code, test, criterion or box changed.
+- **What `app` may reference:** exactly four public `notifier` sentinels: `ErrQueueFull`, `ErrClosed`, `ErrMessageTooLarge` and `ErrInterrupted`.
+- **Why `ErrInterrupted`:** it classifies the result of `Close`, so `finish` can tell whether the shutdown drain was interrupted (§4.13 `finish`, step 3).
+- **Not a public API change:** `ErrInterrupted` is already part of the approved library API (§4.2).
+- **The boundary stays strict:**
+  - `app` gains nothing else;
+  - it still never names `*notifier.Client`;
+  - no other executable package gains any access to `notifier`.
+- **Documents updated:**
+  - spec §4.1: the `app` row of the executable package table, the dependency-direction block, and the AD11 PK4 clarification;
+  - `docs/architecture.md`: the §1 system map and AD11's dependency direction;
+  - ADR-0011: its dependency-direction list.
+- **Left to ticket 16:**
+  - `TestImports_PublicAPIOnly` still allows `app` only the three sentinels this ticket uses, because nothing references `ErrInterrupted` yet;
+  - ticket 16 makes the first use, adds `ErrInterrupted` to the test's `app` rule, and verifies that use through the `app` shutdown tests.

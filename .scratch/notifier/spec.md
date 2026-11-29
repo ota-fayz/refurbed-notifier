@@ -220,13 +220,13 @@ Actors: **library caller** (a Go developer embedding the library), **operator** 
 | `cmd/notify/internal/input` | `LineReader` (pure D21 parser over an `io.Reader`), `Event`, `Run` (the credit-driven reader goroutine body). Does **not** import `notifier`. |
 | `cmd/notify/internal/schedule` | `FirstBoundaryAfter` (pure), `Scheduler` (one `time.Timer`). Does **not** import `notifier`. |
 | `cmd/notify/internal/report` | `Record`, `Reporter` (handler, offer, writer goroutine, finalisation), rendering and escaping, summary. Imports `notifier` (public `Failure` and error types). |
-| `cmd/notify/internal/app` | The event loop: the `Notifier` and `Diagnostics` consumer interfaces, `Deps`, `Run`, `Result`, `ExitCode`. Imports `input`, `schedule`, `report` (types), and `notifier` (**sentinel errors only**). |
+| `cmd/notify/internal/app` | The event loop: the `Notifier` and `Diagnostics` consumer interfaces, `Deps`, `Run`, `Result`, `ExitCode`. Imports `input`, `schedule`, `report` (types), and `notifier` (**sentinel errors only**: `ErrQueueFull`, `ErrClosed`, `ErrMessageTooLarge`, `ErrInterrupted`). |
 
 **Dependency direction (acyclic; Go's `internal` rule prevents any reverse edge into `cmd/notify/...`):**
 
 ```
 cmd/notify (main, run) ──▶ cli, input, schedule, report, app, notifier
-app      ──▶ input, schedule, report, notifier (sentinels: ErrQueueFull, ErrClosed, ErrMessageTooLarge)
+app      ──▶ input, schedule, report, notifier (sentinels: ErrQueueFull, ErrClosed, ErrMessageTooLarge, ErrInterrupted)
 report   ──▶ notifier (Failure, HTTPStatusError, TransportError, ErrNotAttempted)
 cli      ──▶ notifier (Config, Default* constants)
 input    ──▶ (standard library only)
@@ -234,7 +234,18 @@ schedule ──▶ (standard library only)
 notifier ──▶ (standard library only)
 ```
 
-*Clarification of AD11 PK4:* the architecture diagram shows `app` depending only on the consumer-defined interface. To classify `Notify` results, `app` must also import the public sentinel values. That is still public API only (EXE-F1), and `app` never names `*notifier.Client`.
+*Clarification of AD11 PK4:* the architecture diagram shows `app` depending only on the consumer-defined interface. `app` must also import public sentinel values, for two purposes:
+- to classify `Notify` results: `ErrQueueFull`, `ErrClosed` and `ErrMessageTooLarge` (§4.13 `runTick`);
+- to classify the result of `Close`, that is, whether the shutdown drain was interrupted: `ErrInterrupted` (§4.13 `finish`, step 3).
+
+That is still public API only (EXE-F1). `ErrInterrupted` is already part of the approved API (§4.2), so the API doesn't change.
+
+The package-boundary rule stays strict:
+- `app` may reference exactly these four `notifier` identifiers and nothing else;
+- `app` never names `*notifier.Client`;
+- no other executable package gains any `notifier` identifier through this clarification.
+
+`TestImports_PublicAPIOnly` enforces the dependency table above. `ErrInterrupted` is first used in ticket 16, which adds it to the test's `app` rule and verifies the use through the `app` shutdown tests.
 
 ### 4.2 Public Go API (objective 1)
 

@@ -31,12 +31,14 @@ module github.com/ota-fayz/refurbed-notifier   (go 1.26, standard library only)
 cmd/notify/main.go ─ SIGPIPE sink (AD10 DR7) → run(...) → os.Exit(code)
 cmd/notify/run.go  ─ composition: cli → notifier.New → app loop + reporter → exit code
    │
-   ├─▶ internal/cli       flags, validation, help/usage, notifier.Config (D23)          ──▶ notifier (Config, defaults, ErrInvalidConfig)
+   ├─▶ internal/cli       flags, validation, help/usage, notifier.Config (D23)          ──▶ notifier (Config, defaults)
    ├─▶ internal/input     pure D21 parser + credit-driven stdin reader (AD7)             (no notifier import)
    ├─▶ internal/schedule  pure anchored-boundary function + one time.Timer (AD8)         (no notifier import)
    ├─▶ internal/report    bounded records, ErrorHandler, writer, summary (AD10)          ──▶ notifier (Failure, error types)
    └─▶ internal/app       single-owner event loop, signals, Close helper (AD7, AD9)       ──▶ consumer-defined Notify/Close interface
                                                                                               (satisfied by *notifier.Client)
+                                                                                          ──▶ notifier (sentinels only: ErrQueueFull, ErrClosed,
+                                                                                              ErrMessageTooLarge, ErrInterrupted)
 
 notifier (module root, package notifier, one package)
    Config/New/validation (AD4, AD6) → admission ledger + work channel cap Q+C (AD2)
@@ -899,7 +901,7 @@ _Example (EXE-T3):_ a tick at `+1I` runs until `+4.5I` → the boundaries `+2I`,
 
 **Dependency direction**
 - `main` / `run` → the internal packages and the public `notifier` package.
-- `app` → a **small consumer-defined interface** (Notify / Close), not `*notifier.Client`'s implementation.
+- `app` → a **small consumer-defined interface** (Notify / Close), not `*notifier.Client`'s implementation. To classify results, `app` also references exactly four public sentinels: `ErrQueueFull`, `ErrClosed` and `ErrMessageTooLarge` (Notify results), and `ErrInterrupted` (whether Close's drain was interrupted). It references no other `notifier` identifier.
 - `cli` → `notifier.Config` and the exported defaults.
 - `report` → the public `notifier.Failure` and error types, to implement the handler.
 - `input` and `schedule` → **no** `notifier` import.

@@ -10,7 +10,7 @@ Status: accepted (AD11)
 **Dependency direction:**
 - Go's `internal` rule makes the executable's packages unimportable by the library.
 - `input` and `schedule` don't import `notifier`.
-- `app` depends only on a consumer-defined `Notify` / `Close` interface.
+- `app` depends only on a consumer-defined `Notify` / `Close` interface. To classify results it also references exactly four public sentinels: `ErrQueueFull`, `ErrClosed`, `ErrMessageTooLarge`, and `ErrInterrupted` (whether Close's drain was interrupted). It never names `*notifier.Client`. *(Clarified 2026-11-29: this is not a public API change.)*
 - Subprocess tests re-run the test binary through the same `run` path.
 
 **Why:** the compiler enforces the boundaries the design depends on:
