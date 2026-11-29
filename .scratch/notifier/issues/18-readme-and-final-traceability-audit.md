@@ -4,22 +4,22 @@
 
 **Blocked by:** 10 (Library hardening and package docs), 17 (Signal escalation, SIGPIPE and exit-code precedence)
 
-**Status:** ready-for-agent
+**Status:** completed
 
 **Spec:** `.scratch/notifier/spec.md` §4.15, §5.8, §6
 
 ## Acceptance criteria
 
-- [ ] **LIB-O1**: **No ordering contract** (D8): the library and executable documentation say no ordering is guaranteed. *Verified by:* Doc `TestDocs_NoOrderingContract`
-- [ ] **EXE-G4**: **SIGKILL limitation is documented** (D24). *Verified by:* Doc `TestDocs_SIGKILLLimitation`
+- [x] **LIB-O1**: **No ordering contract** (D8): the library and executable documentation say no ordering is guaranteed. *Verified by:* Doc `TestDocs_NoOrderingContract`
+- [x] **EXE-G4**: **SIGKILL limitation is documented** (D24). *Verified by:* Doc `TestDocs_SIGKILLLimitation`
 
 ## Done when
 
-- [ ] Every test named in spec §6 and §5.10 exists under that exact name.
-- [ ] CI is green on all four cells.
-- [ ] All 117 acceptance criteria are ticked across tickets 01 to 18.
-- [ ] `go vet`, `go test ./...` and `go test -race ./...` pass on Go 1.26 and 1.27.
-- [ ] Runtime code uses the standard library only.
+- [x] Every test named in spec §6 and §5.10 exists under that exact name.
+- [x] CI is green on all four cells.
+- [x] All 117 acceptance criteria are ticked across tickets 01 to 18.
+- [x] `go vet`, `go test ./...` and `go test -race ./...` pass on Go 1.26 and 1.27.
+- [x] Runtime code uses the standard library only.
 
 ## Comments
 
@@ -88,3 +88,52 @@
   - the CRLF handling removed.
 
 Kept: Kubernetes' 30 s window (from architecture.md AD9) and "137 from a shell" for SIGKILL. Both are accurate and help readers set G.
+
+**2026-11-29: repository structure review (read-only), then two test cleanups.**
+- **Audit** (no files moved or renamed): 113 tracked files.
+  - **Root:** the library, one package, with 10 production files matching spec §4.1 one for one, and 31 test files. 28 are black-box `notifier_test`; 3 are white-box `notifier` (`export_test.go` and the two in-package registry tests that spec §5.2 lists). 26 hold tests; 4 are support files with no tests (`harness_test.go`, `tls_harness_test.go`, `h2raw_test.go`, `export_test.go`), and 1 is the godoc example.
+    - The root's file count is a consequence of Go, not a defect: a package's tests must sit in its directory. A `tests/` directory would be another package with only the public API. It would lose the `export_test.go` seams (the in-memory dial hook, the probes, the white-box registry tests), or else force test hooks into production code, against ADR-0011 ("no public interface or mock-only API") and AD5 H2.
+    - ADR-0011 also rejects library sub-packages, because the admission mutex's invariants must stay in one package.
+    - Merging the small single-test files would trade topical grouping for a lower count, so it was not done.
+  - **`cmd/notify`:** `main.go` and `run.go` match spec §4.9. The 5 internal packages each have one source file with their tests beside it (ADR-0011 PK4). The 8 `package main` test files must be there: `TestMain` re-runs the test binary, and `subprocessHooks` is unexported in `main`.
+  - **Test infrastructure, all intentional:**
+    - the harnesses of spec §5.3/§5.4;
+    - `input/export_test.go` (`AssemblyCap`, §5.2);
+    - `report/failures_test.go` (real `Failure` fixtures, §5.4);
+    - `withoutProxyVars` in both the root and `cmd/notify` (documented; test code can't be shared across packages).
+    
+    A reference scan found no unused functions, types or variables.
+  - **Docs and process files, all intentional:**
+    - the ADRs map one to one to AD1–AD11 (AD12 and AD13 have no ADR file, and the architecture document links none);
+    - `scripts/lang-checks.sh` is used by CI;
+    - `.scratch/` is the issue tracker, as CLAUDE.md says.
+    
+    Whether `CLAUDE.md`, `docs/agents/` and `.scratch/` ship with the handed-in assignment is the owner's packaging decision, not a structural defect.
+  - **Temporary or generated files:** none tracked. The assignment PDF and three `.DS_Store` files are ignored by `.gitignore`, as intended.
+- **Cleanups, commit `6948538`** (tests only, approved by the owner):
+  1. The unused `MaxResponseHeaderBytes` test export was kept, not removed, because spec §4.8 lists it. The removal had been planned on the audit's claim that nothing referenced it, but the reference check found the spec listing, and the owner chose to keep it. `TestOversizedResponseHeaders` now sizes its cases from it: 2× and ¼× the limit, exactly the 128 KiB and 16 KiB it used before. All 8 subtests still run.
+  2. `(*child).summary()` delegates to `summaryIn`, which stays for tests that read stderr without a child.
+- **Verification:** gofmt, vet, build, `go test ./...` and `-race ./...` pass on Go 1.26.11 and 1.27.4.
+
+**2026-11-29: CI green; ticket completed.**
+- **Commits on origin/main:**
+  - `ff79378`, "Add the README and doc presence tests; audit traceability (ticket 18)";
+  - `6948538`, "Tidy two test helpers found by the repository structure audit".
+  
+  They were pushed together, so `ff79378` has no CI run of its own: run #30, on `6948538`, covers both.
+- GitHub Actions run #30 (attempt 1): https://github.com/ota-fayz/refurbed-notifier/actions/runs/46305782011. The status was read from the GitHub API, not taken from the hand-off message, which arrived while the jobs were still running.
+- All four jobs succeeded, with all 15 steps green in each (gofmt, vet, build, test, race, LANG-1/2/3):
+  - ubuntu-latest / Go 1.26.x (job 141480667231)
+  - ubuntu-latest / Go 1.27.x (job 141480667243)
+  - macos-latest / Go 1.26.x (job 141480666985)
+  - macos-latest / Go 1.27.x (job 141480667198)
+- Checked, 7 boxes in all:
+  - both acceptance criteria: LIB-O1 and EXE-G4;
+  - all 5 Done-when items.
+  
+  On "every test named in spec §6 and §5.10 exists": 156 names in §6 and 9 in §5.10, none missing, and none skips on CI. "CI is green on all four cells": run #30. "All 117 acceptance criteria are ticked across tickets 01 to 18": see the final check below.
+- **Final traceability check** (a script over `docs/requirements.md` §2, spec §6 and every ticket's acceptance criteria):
+  - requirements §2 and spec §6 hold the same 117 criteria;
+  - each is assigned to exactly one ticket, with none missing and none unknown;
+  - all 117 are ticked;
+  - all 18 tickets are `completed`. Ticket 02 (spikes) has no criteria.
