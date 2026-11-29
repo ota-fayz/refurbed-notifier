@@ -4,7 +4,7 @@
 
 **Blocked by:** 04 (Configuration validation), 08 (HTTPS, HTTP/2, Basic auth and the header limit), 13 (Diagnostics reporter and failure accounting)
 
-**Status:** ready-for-agent
+**Status:** completed
 
 **Spec:** `.scratch/notifier/spec.md` §4.9, §4.10, §4.14, §5.4, §5.10
 
@@ -12,18 +12,18 @@
 
 ## Acceptance criteria
 
-- [ ] **EXE-F5**: **Interval flag** (D23): Go duration syntax; default `5s`; `1ns` and `500ms` accepted; `0`, `-1s`, `abc` give exit 2. *Verified by:* U `TestCLI_Interval` + U `TestRun_Exit2Cases`
-- [ ] **EXE-C1**: **URL validation** (D23): each invalid URL gives exit 2 before stdin is read and with no HTTP traffic. *Verified by:* U `TestRun_URLValidation` (6 rejected, 2 accepted; unreachable URL starts)
-- [ ] **EXE-C2**: **Redacting credentials** (D23): with userinfo in `--url`, neither username nor password appears in any output. *Verified by:* Split per OQ-2: (1) Us `TestBasicAuthFromUserinfo_HTTPS` (library, in-memory TLS via cloned-roots hook: receiver gets `Authorization: Basic YWxpY2U6czNjcmV0`, request line has no userinfo); (2) S `TestSubprocess_HTTPSCredentialsRedacted` (`--url https://alice:s3cret@127.0.0.1:<port>/p` against an untrusted-cert TLS receiver → cat 2; neither `alice` nor `s3cret` in stdout/stderr); (3) S `TestSubprocess_HTTPAuthorizationReachesReceiver` (`http://alice:s3cret@…`: header received); plus S `TestSubprocess_NoCredentialsInOutput` (success, failure, timeout, usage-error, shutdown)
-- [ ] **EXE-C4**: **Tuning flags** (D23, D26): timeout, concurrency, queue capacity and maximum size reach the library unchanged. *Verified by:* U `TestCLI_TuningPassThrough` + U `TestRun_LibraryRejectsTuning` (exit 2, no traffic)
-- [ ] **EXE-C5**: **Positional arguments** (D23): exit 2 with a usage error; stdin is not read. *Verified by:* U `TestCLI_PositionalArgs` (never reads stdin)
-- [ ] **EXE-C6**: **Help** (D23): `--help` prints usage to stdout, nothing to stderr, exit 0; usage errors go to stderr. *Verified by:* U `TestRun_HelpAndUsageStreams`
-- [ ] **EXE-X3**: **Exit 2** (D20): missing or malformed URL, bad interval or grace period, any library construction error. *Verified by:* U `TestRun_Exit2Cases` (in-process pre-run; `httptest` count 0; stdin reader fails the test if read)
+- [x] **EXE-F5**: **Interval flag** (D23): Go duration syntax; default `5s`; `1ns` and `500ms` accepted; `0`, `-1s`, `abc` give exit 2. *Verified by:* U `TestCLI_Interval` + U `TestRun_Exit2Cases`
+- [x] **EXE-C1**: **URL validation** (D23): each invalid URL gives exit 2 before stdin is read and with no HTTP traffic. *Verified by:* U `TestRun_URLValidation` (6 rejected, 2 accepted; unreachable URL starts)
+- [x] **EXE-C2**: **Redacting credentials** (D23): with userinfo in `--url`, neither username nor password appears in any output. *Verified by:* Split per OQ-2: (1) Us `TestBasicAuthFromUserinfo_HTTPS` (library, in-memory TLS via cloned-roots hook: receiver gets `Authorization: Basic YWxpY2U6czNjcmV0`, request line has no userinfo); (2) S `TestSubprocess_HTTPSCredentialsRedacted` (`--url https://alice:s3cret@127.0.0.1:<port>/p` against an untrusted-cert TLS receiver → cat 2; neither `alice` nor `s3cret` in stdout/stderr); (3) S `TestSubprocess_HTTPAuthorizationReachesReceiver` (`http://alice:s3cret@…`: header received); plus S `TestSubprocess_NoCredentialsInOutput` (success, failure, timeout, usage-error, shutdown)
+- [x] **EXE-C4**: **Tuning flags** (D23, D26): timeout, concurrency, queue capacity and maximum size reach the library unchanged. *Verified by:* U `TestCLI_TuningPassThrough` + U `TestRun_LibraryRejectsTuning` (exit 2, no traffic)
+- [x] **EXE-C5**: **Positional arguments** (D23): exit 2 with a usage error; stdin is not read. *Verified by:* U `TestCLI_PositionalArgs` (never reads stdin)
+- [x] **EXE-C6**: **Help** (D23): `--help` prints usage to stdout, nothing to stderr, exit 0; usage errors go to stderr. *Verified by:* U `TestRun_HelpAndUsageStreams`
+- [x] **EXE-X3**: **Exit 2** (D20): missing or malformed URL, bad interval or grace period, any library construction error. *Verified by:* U `TestRun_Exit2Cases` (in-process pre-run; `httptest` count 0; stdin reader fails the test if read)
 
 ## Done when
 
-- [ ] `go vet`, `go test ./...` and `go test -race ./...` pass on Go 1.26 and 1.27.
-- [ ] Runtime code uses the standard library only.
+- [x] `go vet`, `go test ./...` and `go test -race ./...` pass on Go 1.26 and 1.27.
+- [x] Runtime code uses the standard library only.
 
 ## Comments
 
@@ -116,3 +116,17 @@ No test process was left afterwards.
 - the Authorization receiver built on `newReceiver`, with locked accessors, and the shared `fileInput` and `finished`.
 
 Kept: two cases overlap between tests (`--concurrency -1`, missing URL), because each serves its own criterion.
+
+**2026-11-29: CI green; ticket completed.**
+- Commit on origin/main: `109f67d`, "Complete the command line: tuning and grace flags, usage, redaction tests (ticket 15)".
+- GitHub Actions run #24 (attempt 1) for `109f67d`: https://github.com/ota-fayz/refurbed-notifier/actions/runs/46284721188.
+- All four jobs succeeded, with all 15 steps green in each (gofmt, vet, build, test, race, LANG-1/2/3):
+  - ubuntu-latest / Go 1.26.x
+  - ubuntu-latest / Go 1.27.x
+  - macos-latest / Go 1.26.x
+  - macos-latest / Go 1.27.x
+- Checked, 9 boxes in all:
+  - all 7 acceptance criteria: EXE-F5, EXE-C1, EXE-C2, EXE-C4, EXE-C5, EXE-C6, EXE-X3;
+  - both Done-when items.
+- **The SIGINT case currently verifies credential redaction only.** The shutdown case of `TestSubprocess_NoCredentialsInOutput` checks that no credential appears in stdout or stderr after SIGINT. Until ticket 16 installs the signal handler, Go's default action ends the child, so this case does not verify graceful shutdown: not the drain, the grace period, the exit status 130, or the summary. That verification belongs to ticket 16 (EXE-C3 and its signal criteria). The same test then exercises the real shutdown path with no edit.
+- The local verification and the mutation results above are unchanged: all 18 effective mutations caught, and the no-op control passed. The equivalent L1 is not counted.
