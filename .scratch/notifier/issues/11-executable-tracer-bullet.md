@@ -4,25 +4,25 @@
 
 **Blocked by:** 03 (Library tracer bullet: one message delivered end to end)
 
-**Status:** ready-for-agent
+**Status:** completed
 
 **Spec:** `.scratch/notifier/spec.md` §4.9, §4.10, §4.11, §4.12, §4.13, §4.14, §5.4
 
 ## Acceptance criteria
 
-- [ ] **EXE-F1**: The executable sends notifications only through the library's public API. *Verified by:* compile + St `TestImports_PublicAPIOnly`
-- [ ] **EXE-F2**: Messages are read from standard input, both from a redirected file and from an interactive pipe. *Verified by:* S `TestSubprocess_StdinFileAndPipe`
-- [ ] **EXE-F3**: **Line splitting** (D21): all specified input vectors split into the expected messages, in order. *Verified by:* U `TestLineReader_Splitting` (all 11 vectors + `iotest.OneByteReader`)
-- [ ] **EXE-F4**: **Per-tick submission** (D15, D22): lines reach the library only at a tick boundary. *Verified by:* Us `TestLoop_SubmitsOnlyAtTicks`
-- [ ] **EXE-T1**: **First tick** (D22): no Notify before `start + I`; pending lines are submitted at `start + I`. *Verified by:* Us `TestLoop_FirstTickAtStartPlusI`
-- [ ] **EXE-E1**: **Natural completion** (D17): `notify --url U < file` with a healthy receiver exits by itself after every line is delivered. *Verified by:* S `TestSubprocess_NaturalCompletionExit0`
-- [ ] **EXE-X1**: **Exit 0** (D20): healthy receiver, valid input (including empty input), no signal. *Verified by:* S `TestSubprocess_Exit0`
+- [x] **EXE-F1**: The executable sends notifications only through the library's public API. *Verified by:* compile + St `TestImports_PublicAPIOnly`
+- [x] **EXE-F2**: Messages are read from standard input, both from a redirected file and from an interactive pipe. *Verified by:* S `TestSubprocess_StdinFileAndPipe`
+- [x] **EXE-F3**: **Line splitting** (D21): all specified input vectors split into the expected messages, in order. *Verified by:* U `TestLineReader_Splitting` (all 11 vectors + `iotest.OneByteReader`)
+- [x] **EXE-F4**: **Per-tick submission** (D15, D22): lines reach the library only at a tick boundary. *Verified by:* Us `TestLoop_SubmitsOnlyAtTicks`
+- [x] **EXE-T1**: **First tick** (D22): no Notify before `start + I`; pending lines are submitted at `start + I`. *Verified by:* Us `TestLoop_FirstTickAtStartPlusI`
+- [x] **EXE-E1**: **Natural completion** (D17): `notify --url U < file` with a healthy receiver exits by itself after every line is delivered. *Verified by:* S `TestSubprocess_NaturalCompletionExit0`
+- [x] **EXE-X1**: **Exit 0** (D20): healthy receiver, valid input (including empty input), no signal. *Verified by:* S `TestSubprocess_Exit0`
 
 ## Done when
 
-- [ ] The subprocess harness (§5.4) is reusable by later tickets.
-- [ ] `go vet`, `go test ./...` and `go test -race ./...` pass on Go 1.26 and 1.27.
-- [ ] Runtime code uses the standard library only.
+- [x] The subprocess harness (§5.4) is reusable by later tickets.
+- [x] `go vet`, `go test ./...` and `go test -race ./...` pass on Go 1.26 and 1.27.
+- [x] Runtime code uses the standard library only.
 
 ## Comments
 
@@ -113,3 +113,17 @@ One Spec finding was a misreading: the transport detail line already renders as 
 - the `append`-free, capacity-bounded `acc` (14).
 
 **Open spec question, for the owner before ticket 16.** §4.1's dependency table lets `app` use only `ErrQueueFull`, `ErrClosed` and `ErrMessageTooLarge`, but §4.13 `finish` step 3 needs `errors.Is(closeErr, notifier.ErrInterrupted)`. `TestImports_PublicAPIOnly` follows §4.1 for now. Ticket 16 will need §4.1 to list `ErrInterrupted`, and the test to allow it.
+
+**2026-11-29: CI green; ticket completed.**
+- Commit on origin/main: `ed18a81`, "Build the executable tracer bullet: notify --url U < file (ticket 11)".
+- GitHub Actions run #15 (attempt 1) for `ed18a81`: https://github.com/ota-fayz/refurbed-notifier/actions/runs/46205602565.
+- All four jobs succeeded, with all 15 steps green in each (gofmt, vet, build, test, race, LANG-1/2/3):
+  - ubuntu-latest / Go 1.26.x
+  - ubuntu-latest / Go 1.27.x
+  - macos-latest / Go 1.26.x
+  - macos-latest / Go 1.27.x
+- Checked, 10 boxes in all:
+  - all 7 acceptance criteria: EXE-F1, EXE-F2, EXE-F3, EXE-F4, EXE-T1, EXE-E1, EXE-X1;
+  - all 3 Done-when items.
+- The local verification and the mutation results above are unchanged. That includes the two surviving equivalent mutations: the first tick at exactly `start`, and relative ticks, whose overrun coverage is EXE-T2/T3 in ticket 12.
+- The §4.1 / §4.13 `ErrInterrupted` question above is still open, for the owner before ticket 16.
