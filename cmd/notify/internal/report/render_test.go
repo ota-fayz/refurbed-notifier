@@ -83,6 +83,42 @@ func TestRender_ExcerptBoundedEscaped(t *testing.T) {
 			`notify: stdin read error: read /dev/stdin: \x22bad\x22\x0a; incomplete final line discarded` + "\n",
 		},
 		{
+			"too large, with the limit",
+			func() Record {
+				r := withLength(NewRecord(TooLarge, []byte("abc"), ""), 3)
+				r.Max = 2
+				return r
+			}(),
+			`notify: line too large: 3 bytes exceeds max 2; excerpt "abc"` + "\n",
+		},
+		{
+			"too large keeps 64 escaped bytes and marks the cut",
+			func() Record {
+				r := withLength(NewRecord(TooLarge, []byte("\""+repeat("a", 63)), ""), 1<<30)
+				r.Max = 65536
+				return r
+			}(),
+			`notify: line too large: 1073741824 bytes exceeds max 65536; excerpt "\x22` + repeat("a", 63) + `"...` + "\n",
+		},
+		{
+			"invalid encoding",
+			func() Record {
+				r := withLength(NewRecord(InvalidEncoding, []byte("ab\xffcd"), ""), 5)
+				r.Offset = 2
+				return r
+			}(),
+			`notify: invalid UTF-8 at byte 2; excerpt "ab\xffcd"` + "\n",
+		},
+		{
+			"invalid encoding of a long line marks the cut",
+			func() Record {
+				r := withLength(NewRecord(InvalidEncoding, []byte(repeat("a", 64)), ""), 65)
+				r.Offset = 64
+				return r
+			}(),
+			`notify: invalid UTF-8 at byte 64; excerpt "` + repeat("a", 64) + `"...` + "\n",
+		},
+		{
 			"not submitted",
 			func() Record { r := NewRecord(NotSubmitted, nil, ""); r.Count = 7; return r }(),
 			"notify: shutdown signal: 7 pending line(s) not submitted\n",
@@ -98,9 +134,10 @@ func TestRender_ExcerptBoundedEscaped(t *testing.T) {
 
 	t.Run("worst cases stay within 1 KiB", func(t *testing.T) {
 		msg, cause := bytes.Repeat([]byte{0}, 1<<20), "notifier: no valid response: "+repeat("\x00", 1<<20)
-		for _, k := range []Kind{FailedStatus, FailedTransport, NotAttempted, ReadError, NotSubmitted} {
+		for _, k := range []Kind{FailedStatus, FailedTransport, NotAttempted, TooLarge, InvalidEncoding, ReadError, NotSubmitted} {
 			rec := withLength(NewRecord(k, msg, cause), 1<<62)
 			rec.Status, rec.Count, rec.PartialLineDiscarded = 999, 1<<62, true
+			rec.Max, rec.Offset = 1<<62, 1<<62
 			if n := len(line(rec)); n > 1024 {
 				t.Errorf("kind %d: %d bytes, want ≤ 1024", k, n)
 			}
@@ -115,4 +152,17 @@ func TestRender_ExcerptBoundedEscaped(t *testing.T) {
 			t.Errorf("got %s, want the excerpt as it was when the record was made", got)
 		}
 	})
+}
+
+// EXE-R5 (D19, D21): the summary reports every counter, invalid_encoding
+// included, in the spec §4.14 format.
+func TestRender_Summary(t *testing.T) {
+	var out bytes.Buffer
+	r := New(&out)
+	r.Start()
+	r.Finalize(Snapshot{Admitted: 5, TooLarge: 2, InvalidEncoding: 3, NotSubmitted: 4, ReadErrors: 1})
+	want := "notify: summary: delivered=5 failed_status=0 failed_transport=0 not_attempted=0 too_large=2 invalid_encoding=3 not_submitted=4 read_errors=1 details_suppressed=0 shutdown=none drain=completed\n"
+	if out.String() != want {
+		t.Errorf("got  %s\nwant %s", out.String(), want)
+	}
 }

@@ -21,6 +21,8 @@ const (
 	FailedStatus    Kind = iota + 1 // category 1
 	FailedTransport                 // category 2
 	NotAttempted                    // shutdown interrupted before the attempt
+	TooLarge                        // a line longer than S, skipped
+	InvalidEncoding                 // a line that is not valid UTF-8, skipped
 	ReadError                       // stdin read error
 	NotSubmitted                    // lines never submitted
 )
@@ -32,6 +34,8 @@ type Record struct {
 	Kind                 Kind
 	Status               int
 	Length               int64 // message or line length
+	Max                  int   // TooLarge: the maximum size S
+	Offset               int   // InvalidEncoding: the offset of the first invalid byte
 	Count                int   // NotSubmitted
 	PartialLineDiscarded bool  // ReadError: an incomplete final line was discarded
 	excerptLen           uint8
@@ -60,8 +64,8 @@ type DeliveryCounts struct{ Cat1, Cat2, NotAttempted uint64 }
 
 // Snapshot is the run's final state, rendered as the summary.
 type Snapshot struct {
-	Admitted, TooLarge, NotSubmitted, ReadErrors uint64
-	FinalizeStart                                time.Time
+	Admitted, TooLarge, InvalidEncoding, NotSubmitted, ReadErrors uint64
+	FinalizeStart                                                 time.Time
 }
 
 // Stats are the reporter's final detail counts (EXE-R3): Emitted +
@@ -207,6 +211,12 @@ func appendLine(dst []byte, rec Record) []byte {
 	case NotAttempted:
 		dst = append(dst, "not attempted (shutdown interrupted)"...)
 		dst = appendMessage(dst, rec)
+	case TooLarge:
+		dst = fmt.Appendf(dst, "line too large: %d bytes exceeds max %d", rec.Length, rec.Max)
+		dst = appendExcerpt(dst, rec)
+	case InvalidEncoding:
+		dst = fmt.Appendf(dst, "invalid UTF-8 at byte %d", rec.Offset)
+		dst = appendExcerpt(dst, rec)
 	case ReadError:
 		dst = append(dst, "stdin read error: "...)
 		dst = appendCause(dst, rec.cause[:rec.causeLen])
@@ -219,10 +229,21 @@ func appendLine(dst []byte, rec Record) []byte {
 	return append(dst, '\n')
 }
 
-// appendMessage appends the message length and its quoted, escaped excerpt,
-// with "..." when the message was longer than the excerpt.
+// appendMessage appends the message length and its excerpt.
 func appendMessage(dst []byte, rec Record) []byte {
-	dst = fmt.Appendf(dst, "; message (len=%d) \"", rec.Length)
+	dst = fmt.Appendf(dst, "; message (len=%d) ", rec.Length)
+	return appendQuoted(dst, rec)
+}
+
+// appendExcerpt appends the line's excerpt.
+func appendExcerpt(dst []byte, rec Record) []byte {
+	return appendQuoted(append(dst, "; excerpt "...), rec)
+}
+
+// appendQuoted appends the quoted, escaped excerpt, with "..." when the
+// message or line was longer than the excerpt.
+func appendQuoted(dst []byte, rec Record) []byte {
+	dst = append(dst, '"')
 	dst = appendEscaped(dst, rec.excerpt[:rec.excerptLen])
 	dst = append(dst, '"')
 	if rec.Length > excerptLimit {
@@ -248,10 +269,9 @@ func appendCause(dst []byte, cause []byte) []byte {
 func (r *Reporter) summary(s Snapshot) string {
 	dc := r.DeliveryCounts()
 	delivered := s.Admitted - dc.Cat1 - dc.Cat2 - dc.NotAttempted
-	// invalid_encoding, shutdown and drain are fixed until the tickets that
-	// add UTF-8 checking (14) and signals (16, 17).
-	return fmt.Sprintf("summary: delivered=%d failed_status=%d failed_transport=%d not_attempted=%d too_large=%d invalid_encoding=0 not_submitted=%d read_errors=%d details_suppressed=%d shutdown=none drain=completed",
-		delivered, dc.Cat1, dc.Cat2, dc.NotAttempted, s.TooLarge, s.NotSubmitted, s.ReadErrors, r.enqueueSuppressed.Load()+r.writeSuppressed+r.flushSuppressed)
+	// shutdown and drain are fixed until the tickets that add signals (16, 17).
+	return fmt.Sprintf("summary: delivered=%d failed_status=%d failed_transport=%d not_attempted=%d too_large=%d invalid_encoding=%d not_submitted=%d read_errors=%d details_suppressed=%d shutdown=none drain=completed",
+		delivered, dc.Cat1, dc.Cat2, dc.NotAttempted, s.TooLarge, s.InvalidEncoding, s.NotSubmitted, s.ReadErrors, r.enqueueSuppressed.Load()+r.writeSuppressed+r.flushSuppressed)
 }
 
 // appendEscaped appends b with printable ASCII except " and \ as is and

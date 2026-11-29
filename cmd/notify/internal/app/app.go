@@ -55,24 +55,26 @@ func ExitCode(failures uint64) int {
 
 // loop is the state Run owns.
 type loop struct {
-	d                                  Deps
-	pending                            [][]byte
-	committedLines                     int // lines committed so far (for OnCommit)
-	creditOut                          bool
-	inputDone                          bool
-	admitted                           uint64
-	notSubmitted, tooLarge, readErrors uint64
-	credits                            chan struct{}
-	sched                              *schedule.Scheduler
-	closeStarted                       bool
-	closeResult                        chan error
+	d                                                   Deps
+	pending                                             [][]byte
+	committedLines                                      int // lines committed so far (for OnCommit)
+	budget                                              int // P: the bytes pending input may hold
+	committed, reserved                                 int // charged against P: pending lines, and the outstanding credit
+	creditOut                                           bool
+	inputDone                                           bool
+	admitted                                            uint64
+	notSubmitted, tooLarge, invalidEncoding, readErrors uint64
+	credits                                             chan struct{}
+	sched                                               *schedule.Scheduler
+	closeStarted                                        bool
+	closeResult                                         chan error
 }
 
 // Run runs the event loop until the input has ended, every line has been
 // submitted, and the client's Close has returned.
 func Run(d Deps) Result {
 	start := time.Now() // D22: ticks are anchored here
-	l := &loop{d: d, credits: make(chan struct{}, 1), closeResult: make(chan error, 1)}
+	l := &loop{d: d, budget: pendingBudget(d.MaxLine), credits: make(chan struct{}, 1), closeResult: make(chan error, 1)}
 	l.sched = schedule.NewScheduler(start, d.Interval)
 	events, stop := make(chan input.Event), make(chan struct{})
 	defer close(stop) // releases the reader if it is waiting; never joined
@@ -110,8 +112,20 @@ func Run(d Deps) Result {
 	}
 }
 
+// pendingBudget is P = max(1 MiB, S + 64) (AD7): room for at least one line
+// of S bytes.
+func pendingBudget(maxLine int) int { return max(1<<20, lineCost(maxLine)) }
+
+// lineCost is what a pending line of n bytes is charged against P: its bytes
+// and 64 for its bookkeeping.
+func lineCost(n int) int { return n + 64 }
+
+// maybeGrantCredit lets the reader produce one more record, if P has room
+// for a line of S bytes; the credit reserves that room until the record is
+// committed.
 func (l *loop) maybeGrantCredit() {
-	if !l.inputDone && !l.creditOut {
+	if !l.inputDone && !l.creditOut && l.budget-l.committed-l.reserved >= lineCost(l.d.MaxLine) {
+		l.reserved = lineCost(l.d.MaxLine)
 		l.credits <- struct{}{} // capacity 1, at most one outstanding
 		l.creditOut = true
 	}
@@ -119,14 +133,22 @@ func (l *loop) maybeGrantCredit() {
 
 // commit takes ownership of one input event.
 func (l *loop) commit(ev input.Event) {
-	l.creditOut = false
+	l.creditOut, l.reserved = false, 0
 	switch ev.Kind {
 	case input.KindLine:
 		l.pending = append(l.pending, ev.Line)
+		l.committed += lineCost(len(ev.Line))
 		l.committedLines++
 		if l.d.OnCommit != nil {
 			l.d.OnCommit(l.committedLines)
 		}
+	case input.KindTooLarge:
+		l.offerTooLarge(ev.Excerpt, ev.Length)
+	case input.KindInvalidEncoding:
+		l.invalidEncoding++
+		rec := report.NewRecord(report.InvalidEncoding, ev.Excerpt, "")
+		rec.Length, rec.Offset = ev.Length, ev.InvalidOffset
+		l.d.Diagnostics.Offer(rec)
 	case input.KindReadError:
 		l.readErrors++
 		rec := report.NewRecord(report.ReadError, nil, ev.Err.Error())
@@ -136,6 +158,15 @@ func (l *loop) commit(ev input.Event) {
 	case input.KindEOF:
 		l.inputDone = true
 	}
+}
+
+// offerTooLarge counts a line of length n that is too large and offers its
+// record, with the line's excerpt.
+func (l *loop) offerTooLarge(excerpt []byte, n int64) {
+	l.tooLarge++
+	rec := report.NewRecord(report.TooLarge, excerpt, "")
+	rec.Length, rec.Max = n, l.d.MaxLine
+	l.d.Diagnostics.Offer(rec)
 }
 
 // runTick submits a snapshot of the pending lines, one Notify call each,
@@ -150,10 +181,11 @@ func (l *loop) runTick() {
 		case errors.Is(err, notifier.ErrQueueFull):
 			return
 		case errors.Is(err, notifier.ErrMessageTooLarge):
-			l.tooLarge++ // defensive: the reader enforces the limit first
+			l.offerTooLarge(l.pending[0], int64(len(l.pending[0]))) // defensive: the reader enforces the limit first
 		default: // ErrClosed or anything else (defensive): never retried
 			l.notSubmitted++
 		}
+		l.committed -= lineCost(len(l.pending[0]))
 		l.pending[0] = nil
 		l.pending = l.pending[1:]
 	}
@@ -171,9 +203,12 @@ func (l *loop) maybeStartNaturalClose() {
 
 func (l *loop) finish() Result {
 	dc := l.d.Diagnostics.DeliveryCounts()
-	failures := dc.Cat1 + dc.Cat2 + dc.NotAttempted + l.tooLarge + l.notSubmitted + l.readErrors
+	failures := dc.Cat1 + dc.Cat2 + dc.NotAttempted + l.tooLarge + l.invalidEncoding + l.notSubmitted + l.readErrors
 	return Result{
 		ExitCode: ExitCode(failures),
-		Snapshot: report.Snapshot{Admitted: l.admitted, TooLarge: l.tooLarge, NotSubmitted: l.notSubmitted, ReadErrors: l.readErrors, FinalizeStart: time.Now()},
+		Snapshot: report.Snapshot{
+			Admitted: l.admitted, TooLarge: l.tooLarge, InvalidEncoding: l.invalidEncoding, NotSubmitted: l.notSubmitted, ReadErrors: l.readErrors,
+			FinalizeStart: time.Now(),
+		},
 	}
 }

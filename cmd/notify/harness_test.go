@@ -276,14 +276,20 @@ func newCollector(t *testing.T) *collector { return newStatusCollector(t, http.S
 // newStatusCollector returns a receiver that answers every request with
 // status.
 func newStatusCollector(t *testing.T, status int) *collector {
+	return newReceiver(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) })
+}
+
+// newReceiver returns a receiver that records each message, then lets
+// answer respond to the request.
+func newReceiver(t *testing.T, answer http.HandlerFunc) *collector {
 	t.Helper()
 	c := &collector{}
 	c.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
+		b, _ := io.ReadAll(r.Body) // read in full first: only then does the server notice a client closing
 		c.mu.Lock()
 		c.bodies = append(c.bodies, string(b))
 		c.mu.Unlock()
-		w.WriteHeader(status)
+		answer(w, r)
 	}))
 	t.Cleanup(c.Close)
 	return c
