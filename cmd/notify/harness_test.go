@@ -239,14 +239,7 @@ func (c *child) wait(timeout time.Duration) int {
 }
 
 // summary returns the child's summary line from stderr, or "".
-func (c *child) summary() string {
-	for _, line := range strings.Split(c.stderr.String(), "\n") {
-		if strings.HasPrefix(line, "notify: summary: ") {
-			return line
-		}
-	}
-	return ""
-}
+func (c *child) summary() string { return summaryIn(c.stderr.String()) }
 
 // withoutProxyVars drops inherited proxy variables (and REQUEST_METHOD,
 // under which net/http ignores HTTP_PROXY), so the child talks to the local

@@ -28,15 +28,19 @@ func headerSized(status, n int) *receiver {
 // Headers well below the limit are classified by status. The exact boundary
 // is not asserted (HTTP/2 counts header-list units with padding; spike S4).
 func TestOversizedResponseHeaders(t *testing.T) {
+	const (
+		wellAbove = 2 * notifier.MaxResponseHeaderBytes // 128 KiB
+		wellBelow = notifier.MaxResponseHeaderBytes / 4 // 16 KiB
+	)
 	cases := []struct {
 		name         string
 		status, size int
 		oversized    bool // category 2 expected; otherwise classified by status
 	}{
-		{"200 with 128 KiB of headers", 200, 128 << 10, true},
-		{"500 with 128 KiB of headers", 500, 128 << 10, true}, // no status is known
-		{"200 with 16 KiB of headers", 200, 16 << 10, false},
-		{"503 with 16 KiB of headers", 503, 16 << 10, false},
+		{"200 with 128 KiB of headers", 200, wellAbove, true},
+		{"500 with 128 KiB of headers", 500, wellAbove, true}, // no status is known
+		{"200 with 16 KiB of headers", 200, wellBelow, false},
+		{"503 with 16 KiB of headers", 503, wellBelow, false},
 	}
 	for _, overTLS := range []bool{false, true} {
 		for _, tc := range cases {
