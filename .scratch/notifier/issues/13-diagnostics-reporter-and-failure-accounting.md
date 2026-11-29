@@ -4,23 +4,23 @@
 
 **Blocked by:** 06 (Delivery failures reach the handler), 11 (Executable tracer bullet: `notify --url U < file` delivers and exits 0)
 
-**Status:** ready-for-agent
+**Status:** completed
 
 **Spec:** `.scratch/notifier/spec.md` §4.14
 
 ## Acceptance criteria
 
-- [ ] **EXE-R1**: **Handler unaffected by stderr** (D19): with an unread stderr pipe, handler calls never wait and every request reaches the receiver. *Verified by:* Us `TestReporter_HandlerNeverWaits` (writer blocked forever; M Handle calls return; counts exact) + S `TestSubprocess_UnreadStderr` (all M requests reach the receiver)
-- [ ] **EXE-R3**: **No double-counting of details** (D19): details emitted + suppressed (enqueue, write and flush suppression) = failure reports offered to the reporter, each counted once. Not every detail is guaranteed to be printed. *Verified by:* U `TestReporter_DetailAccounting` (queue overflow, write errors, short writes, flush expiry)
-- [ ] **EXE-R4**: **Bounded and safe excerpts** (D19): long and binary payloads give bounded, escaped excerpts. *Verified by:* U `TestRender_ExcerptBoundedEscaped`
-- [ ] **EXE-R5**: **Stdout unused, summary always attempted** (D19, D23): stdout stays empty; the final summary is attempted on stderr in every run, including when every notification succeeded (best-effort I/O, write errors ignored). *Verified by:* S `TestSubprocess_StdoutEmptySummaryOnStderr` (all-success and failure runs)
-- [ ] **EXE-R6**: **Output failure does not change outcomes** (D19): a closed or failing stderr leaves outcomes and counters unchanged. *Verified by:* U `TestReporter_OutputFailureNoEffect` + S `TestSubprocess_ClosedStderr` (EPIPE)
-- [ ] **EXE-X5**: **Diagnostics do not change the status** (D20): stderr closed or details suppressed give the same exit status. *Verified by:* S `TestSubprocess_DiagnosticsDoNotChangeStatus`
+- [x] **EXE-R1**: **Handler unaffected by stderr** (D19): with an unread stderr pipe, handler calls never wait and every request reaches the receiver. *Verified by:* Us `TestReporter_HandlerNeverWaits` (writer blocked forever; M Handle calls return; counts exact) + S `TestSubprocess_UnreadStderr` (all M requests reach the receiver)
+- [x] **EXE-R3**: **No double-counting of details** (D19): details emitted + suppressed (enqueue, write and flush suppression) = failure reports offered to the reporter, each counted once. Not every detail is guaranteed to be printed. *Verified by:* U `TestReporter_DetailAccounting` (queue overflow, write errors, short writes, flush expiry)
+- [x] **EXE-R4**: **Bounded and safe excerpts** (D19): long and binary payloads give bounded, escaped excerpts. *Verified by:* U `TestRender_ExcerptBoundedEscaped`
+- [x] **EXE-R5**: **Stdout unused, summary always attempted** (D19, D23): stdout stays empty; the final summary is attempted on stderr in every run, including when every notification succeeded (best-effort I/O, write errors ignored). *Verified by:* S `TestSubprocess_StdoutEmptySummaryOnStderr` (all-success and failure runs)
+- [x] **EXE-R6**: **Output failure does not change outcomes** (D19): a closed or failing stderr leaves outcomes and counters unchanged. *Verified by:* U `TestReporter_OutputFailureNoEffect` + S `TestSubprocess_ClosedStderr` (EPIPE)
+- [x] **EXE-X5**: **Diagnostics do not change the status** (D20): stderr closed or details suppressed give the same exit status. *Verified by:* S `TestSubprocess_DiagnosticsDoNotChangeStatus`
 
 ## Done when
 
-- [ ] `go vet`, `go test ./...` and `go test -race ./...` pass on Go 1.26 and 1.27.
-- [ ] Runtime code uses the standard library only.
+- [x] `go vet`, `go test ./...` and `go test -race ./...` pass on Go 1.26 and 1.27.
+- [x] Runtime code uses the standard library only.
 
 ## Comments
 
@@ -120,3 +120,21 @@ Kept: the `childOption` variadic, which leaves the existing `startChild` callers
   - Checked by killing the parent of the unread-stderr tests with `-timeout 1s`: the child left behind had exited 15 s later.
 - **After the fix, no test child remains** after normal runs, after a parent killed at 5 s (its child ended within the 20 s lifetime), or after the full verification on both Go versions.
 - **Verification after these changes** (Go 1.26.11 and 1.27.4): gofmt, vet, build, `go test ./...`, `-race` × 3, 20 repeated runs, the report tests 50 times (20 under `-race`), the ticket-13 subprocess tests 10 times, and LANG-1/2/3 all pass. The 18 mutation results and the no-op control above are unchanged, because `report.go` and `main.go` didn't change.
+
+**2026-11-29: CI green; ticket completed.**
+- Commits on origin/main, pushed together:
+  - `da10856`, "Bound and account for diagnostics; absorb SIGPIPE (ticket 13)": the implementation and tests;
+  - `c5a84f6`, "Docs: adopt the snapshot-then-close finalisation order (AD10 DR5, ADR-0010)": documentation only;
+  - `7e479d9`, "Bound the handler-panic child's own lifetime so it can't outlive its parent": test harness only.
+- GitHub Actions run #20 (attempt 1) for `7e479d9`, the head of the push, which covers all three commits (`da10856` and `c5a84f6` have no separate run): https://github.com/ota-fayz/refurbed-notifier/actions/runs/46272796456.
+- All four jobs succeeded, with all 15 steps green in each (gofmt, vet, build, test, race, LANG-1/2/3):
+  - ubuntu-latest / Go 1.26.x
+  - ubuntu-latest / Go 1.27.x
+  - macos-latest / Go 1.26.x
+  - macos-latest / Go 1.27.x
+- Checked, 8 boxes in all:
+  - all 6 acceptance criteria: EXE-R1, EXE-R3, EXE-R4, EXE-R5, EXE-R6, EXE-X5;
+  - both Done-when items.
+- **Reporter finalisation:** the order clarified above stands. The writer gets the final snapshot, the detail queue is closed, the writer drains every remaining record and writes the summary as the last stderr line, then `Finalize` returns the counters. The order is recorded in `docs/architecture.md` (AD10 DR5) and ADR-0010 as dated clarifications that keep the original text as history (`c5a84f6`). The reporter code didn't change.
+- **Panic subprocess cleanup:** the fix above stands. The LIB-X1 panic child exits with status 4 by itself if the handler's panic hasn't ended it within its 20 s lifetime, so it can't outlive a parent that has been killed. `TestPanicChild_EndsItselfIfThePanicDoesNot` guards this (`7e479d9`), and it passed in CI on all four jobs.
+- The local verification and the mutation results above are unchanged: all 18 real mutations caught (including the first-run survivor #4, a write error with `n == len`), and the no-op control passed. The SIGPIPE sink brought forward from ticket 17 stays in place; ticket 17 still owns EXE-G5.
