@@ -39,6 +39,7 @@ func TestMain(m *testing.M) {
 // childMain is the child process: it installs the hooks on fd 3 and runs
 // the program.
 func childMain() int {
+	installSIGPIPESink() // as main does, before any output (AD10 DR7)
 	var args []string
 	if err := json.Unmarshal([]byte(os.Getenv(argsEnv)), &args); err != nil {
 		fmt.Fprintf(os.Stderr, "harness: bad %s: %v\n", argsEnv, err)
@@ -91,8 +92,9 @@ func fromPipe() childInput { return childInput{} }
 type child struct {
 	t              *testing.T
 	cmd            *exec.Cmd
-	stdin          *os.File // the pipe's write end, for fromPipe; nil otherwise
-	stdout, stderr lockedBuffer
+	stdin          *os.File     // the pipe's write end, for fromPipe; nil otherwise
+	stdout, stderr lockedBuffer // with withStderr, stderr stays empty
+	stderrFile     *os.File
 
 	mu       sync.Mutex
 	hooks    []string      // every line the child wrote on fd 3, drained continuously
@@ -103,8 +105,18 @@ type child struct {
 	state *os.ProcessState // set when done is closed
 }
 
+// childOption changes how a child is started.
+type childOption func(*child)
+
+// withStderr makes f the child's stderr instead of a captured buffer: a pipe
+// nobody reads, or whose read end is closed. The parent's copy is closed
+// once the child has started.
+func withStderr(f *os.File) childOption {
+	return func(c *child) { c.cmd.Stderr, c.stderrFile = f, f }
+}
+
 // startChild starts notify with args.
-func startChild(t *testing.T, args []string, in childInput) *child {
+func startChild(t *testing.T, args []string, in childInput, opts ...childOption) *child {
 	t.Helper()
 	encoded, err := json.Marshal(args)
 	if err != nil {
@@ -114,8 +126,14 @@ func startChild(t *testing.T, args []string, in childInput) *child {
 	c.cmd = exec.Command(os.Args[0], "-test.run=^$")
 	c.cmd.Env = append(withoutProxyVars(os.Environ()), subprocessEnv+"=1", argsEnv+"="+string(encoded))
 	c.cmd.Stdout, c.cmd.Stderr = &c.stdout, &c.stderr
+	for _, o := range opts {
+		o(c)
+	}
 
 	var closeAfterStart []*os.File // the child keeps its own copies
+	if c.stderrFile != nil {
+		closeAfterStart = append(closeAfterStart, c.stderrFile)
+	}
 	if in.file != "" {
 		f, err := os.Open(in.file)
 		if err != nil {
@@ -252,7 +270,12 @@ type collector struct {
 	bodies []string
 }
 
-func newCollector(t *testing.T) *collector {
+// newCollector returns a receiver that answers every request with 200.
+func newCollector(t *testing.T) *collector { return newStatusCollector(t, http.StatusOK) }
+
+// newStatusCollector returns a receiver that answers every request with
+// status.
+func newStatusCollector(t *testing.T, status int) *collector {
 	t.Helper()
 	c := &collector{}
 	c.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -260,9 +283,17 @@ func newCollector(t *testing.T) *collector {
 		c.mu.Lock()
 		c.bodies = append(c.bodies, string(b))
 		c.mu.Unlock()
+		w.WriteHeader(status)
 	}))
 	t.Cleanup(c.Close)
 	return c
+}
+
+// Received returns how many requests have arrived so far.
+func (c *collector) Received() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.bodies)
 }
 
 // Bodies returns the received messages, sorted (no ordering contract).

@@ -3,11 +3,11 @@
 package report
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -25,31 +25,34 @@ const (
 	NotSubmitted                    // lines never submitted
 )
 
-// Record is one diagnostic line, before rendering.
+// Record is one diagnostic line, before rendering. Its excerpt and cause
+// are fixed-size copies, so a queued record never retains or aliases a
+// message (spec §4.14, AD10 DR1).
 type Record struct {
 	Kind                 Kind
 	Status               int
-	Length               int64
-	Count                int
-	PartialLineDiscarded bool
-	excerpt              string
-	cause                string
+	Length               int64 // message or line length
+	Count                int   // NotSubmitted
+	PartialLineDiscarded bool  // ReadError: an incomplete final line was discarded
+	excerptLen           uint8
+	excerpt              [excerptLimit]byte
+	causeLen             uint16
+	cause                [causeLimit]byte
 }
 
 // Excerpt and cause limits (spec §4.14).
 const (
-	excerptLimit = 64
-	causeLimit   = 512
+	excerptLimit = 64  // message bytes kept for the excerpt
+	causeLimit   = 512 // cause bytes kept, and the escaped cause's bound
 )
 
 // NewRecord returns a record of kind with copies of at most the first 64
-// bytes of excerpt and 512 bytes of cause; it never aliases either.
+// bytes of excerpt and 512 bytes of cause.
 func NewRecord(kind Kind, excerpt []byte, cause string) Record {
-	return Record{
-		Kind:    kind,
-		excerpt: string(excerpt[:min(len(excerpt), excerptLimit)]),  // string([]byte) copies
-		cause:   strings.Clone(cause[:min(len(cause), causeLimit)]), // a substring would share the full cause
-	}
+	rec := Record{Kind: kind}
+	rec.excerptLen = uint8(copy(rec.excerpt[:], excerpt))
+	rec.causeLen = uint16(copy(rec.cause[:], cause))
+	return rec
 }
 
 // DeliveryCounts are the delivery failures reported by the library.
@@ -61,6 +64,10 @@ type Snapshot struct {
 	FinalizeStart                                time.Time
 }
 
+// Stats are the reporter's final detail counts (EXE-R3): Emitted +
+// EnqueueSuppressed + WriteSuppressed + FlushSuppressed == Offered.
+type Stats struct{ Offered, Emitted, EnqueueSuppressed, WriteSuppressed, FlushSuppressed uint64 }
+
 // Reporter collects failures from the library's handler and the event loop,
 // and writes them from a single writer goroutine.
 type Reporter struct {
@@ -69,8 +76,10 @@ type Reporter struct {
 	final                    chan Snapshot
 	done                     chan struct{}
 	cat1, cat2, notAttempted atomic.Uint64
+	offered                  atomic.Uint64
 	enqueueSuppressed        atomic.Uint64
-	writeSuppressed          uint64 // writer-owned
+	// Writer-owned; final, and safe to read, once done is closed.
+	emitted, writeSuppressed, flushSuppressed uint64
 }
 
 // New returns a Reporter writing to w. Start starts its writer.
@@ -101,6 +110,7 @@ func (r *Reporter) Handle(f notifier.Failure) {
 // Offer queues rec without blocking; when the queue is full the record is
 // suppressed and counted.
 func (r *Reporter) Offer(rec Record) {
+	r.offered.Add(1)
 	select {
 	case r.ch <- rec:
 	default:
@@ -117,45 +127,122 @@ func (r *Reporter) DeliveryCounts() DeliveryCounts {
 // Start starts the writer goroutine.
 func (r *Reporter) Start() { go r.write() }
 
-// Finalize hands over the final snapshot, stops accepting records, and
-// returns after the summary was written.
-func (r *Reporter) Finalize(s Snapshot) {
+// Finalize hands over the final snapshot and stops accepting records. It
+// returns the detail counts once the writer has written or suppressed every
+// queued record and attempted the summary (AD10 DR5). Every producer must
+// have stopped: the library's handler once Close returned, the loop once
+// app.Run returned.
+func (r *Reporter) Finalize(s Snapshot) Stats {
 	r.final <- s
 	close(r.ch)
 	<-r.done
+	return r.stats()
 }
 
+// flushWindow is F: once it has passed since finalisation began, no further
+// detail write begins (AD10 DR6).
+const flushWindow = time.Second
+
+// write is the single writer: it writes or suppresses each record, then the
+// summary, in one Write each.
 func (r *Reporter) write() {
 	defer close(r.done)
+	var (
+		buf      = make([]byte, 0, 1024) // a line is at most 1 KiB
+		s        Snapshot
+		final    bool
+		deadline time.Time
+	)
 	for rec := range r.ch {
-		line := "notify: " + render(rec) + "\n"
-		if n, err := io.WriteString(r.w, line); err != nil || n < len(line) {
+		if !final {
+			select {
+			case s = <-r.final:
+				final, deadline = true, s.FinalizeStart.Add(flushWindow)
+			default:
+			}
+		}
+		if final && !time.Now().Before(deadline) {
+			r.flushSuppressed++
+			continue
+		}
+		buf = appendLine(buf[:0], rec)
+		if n, err := r.w.Write(buf); err != nil || n < len(buf) {
 			r.writeSuppressed++
+		} else {
+			r.emitted++
 		}
 	}
-	s := <-r.final
-	io.WriteString(r.w, "notify: "+r.summary(s)+"\n")
+	if !final {
+		s = <-r.final // Finalize sends it before closing ch
+	}
+	r.w.Write(fmt.Appendf(buf[:0], "notify: %s\n", r.summary(s))) // errors ignored: best effort (D19)
 }
 
-func render(rec Record) string {
-	msg := fmt.Sprintf("; message (len=%d) %s", rec.Length, quote(rec.excerpt, rec.Length > excerptLimit))
+// stats reads the detail counts; the writer's are final once done is closed.
+func (r *Reporter) stats() Stats {
+	return Stats{
+		Offered: r.offered.Load(), Emitted: r.emitted,
+		EnqueueSuppressed: r.enqueueSuppressed.Load(), WriteSuppressed: r.writeSuppressed, FlushSuppressed: r.flushSuppressed,
+	}
+}
+
+// appendLine appends rec's diagnostic line to dst (spec §4.14 formats). The
+// line is at most 1 KiB: the escaped excerpt is at most 256 bytes and the
+// escaped cause at most 512.
+func appendLine(dst []byte, rec Record) []byte {
+	dst = append(dst, "notify: "...)
 	switch rec.Kind {
 	case FailedStatus:
-		return fmt.Sprintf("delivery failed: status %d %s%s", rec.Status, http.StatusText(rec.Status), msg)
+		dst = fmt.Appendf(dst, "delivery failed: status %d", rec.Status)
+		if text := http.StatusText(rec.Status); text != "" {
+			dst = append(dst, ' ')
+			dst = append(dst, text...)
+		}
+		dst = appendMessage(dst, rec)
 	case FailedTransport:
 		// The library's TransportError text is "notifier: no valid response: …".
-		return "delivery failed: " + strings.TrimPrefix(escape(rec.cause), "notifier: ") + msg
+		dst = append(dst, "delivery failed: "...)
+		dst = appendCause(dst, bytes.TrimPrefix(rec.cause[:rec.causeLen], []byte("notifier: ")))
+		dst = appendMessage(dst, rec)
 	case NotAttempted:
-		return "not attempted (shutdown interrupted)" + msg
+		dst = append(dst, "not attempted (shutdown interrupted)"...)
+		dst = appendMessage(dst, rec)
 	case ReadError:
-		s := "stdin read error: " + escape(rec.cause)
+		dst = append(dst, "stdin read error: "...)
+		dst = appendCause(dst, rec.cause[:rec.causeLen])
 		if rec.PartialLineDiscarded {
-			s += "; incomplete final line discarded"
+			dst = append(dst, "; incomplete final line discarded"...)
 		}
-		return s
 	default: // NotSubmitted
-		return fmt.Sprintf("shutdown signal: %d pending line(s) not submitted", rec.Count)
+		dst = fmt.Appendf(dst, "shutdown signal: %d pending line(s) not submitted", rec.Count)
 	}
+	return append(dst, '\n')
+}
+
+// appendMessage appends the message length and its quoted, escaped excerpt,
+// with "..." when the message was longer than the excerpt.
+func appendMessage(dst []byte, rec Record) []byte {
+	dst = fmt.Appendf(dst, "; message (len=%d) \"", rec.Length)
+	dst = appendEscaped(dst, rec.excerpt[:rec.excerptLen])
+	dst = append(dst, '"')
+	if rec.Length > excerptLimit {
+		dst = append(dst, "..."...)
+	}
+	return dst
+}
+
+// appendCause appends cause escaped and cut to at most 512 bytes, never in
+// the middle of an escape.
+func appendCause(dst []byte, cause []byte) []byte {
+	limit := len(dst) + causeLimit
+	for _, c := range cause {
+		n := len(dst)
+		dst = appendEscaped(dst, []byte{c})
+		if len(dst) > limit {
+			return dst[:n]
+		}
+	}
+	return dst
 }
 
 func (r *Reporter) summary(s Snapshot) string {
@@ -164,29 +251,19 @@ func (r *Reporter) summary(s Snapshot) string {
 	// invalid_encoding, shutdown and drain are fixed until the tickets that
 	// add UTF-8 checking (14) and signals (16, 17).
 	return fmt.Sprintf("summary: delivered=%d failed_status=%d failed_transport=%d not_attempted=%d too_large=%d invalid_encoding=0 not_submitted=%d read_errors=%d details_suppressed=%d shutdown=none drain=completed",
-		delivered, dc.Cat1, dc.Cat2, dc.NotAttempted, s.TooLarge, s.NotSubmitted, s.ReadErrors, r.enqueueSuppressed.Load()+r.writeSuppressed)
+		delivered, dc.Cat1, dc.Cat2, dc.NotAttempted, s.TooLarge, s.NotSubmitted, s.ReadErrors, r.enqueueSuppressed.Load()+r.writeSuppressed+r.flushSuppressed)
 }
 
-// quote renders an excerpt in double quotes, escaped, with "..." when it
-// was truncated.
-func quote(excerpt string, truncated bool) string {
-	s := `"` + escape(excerpt) + `"`
-	if truncated {
-		s += "..."
-	}
-	return s
-}
-
-// escape keeps printable ASCII except " and \ and writes every other byte
-// as \xNN.
-func escape(s string) string {
-	var b strings.Builder
-	for i := 0; i < len(s); i++ {
-		if c := s[i]; c >= 0x20 && c <= 0x7e && c != '"' && c != '\\' {
-			b.WriteByte(c)
+// appendEscaped appends b with printable ASCII except " and \ as is and
+// every other byte as \xNN.
+func appendEscaped(dst, b []byte) []byte {
+	const hex = "0123456789abcdef"
+	for _, c := range b {
+		if c >= 0x20 && c <= 0x7e && c != '"' && c != '\\' {
+			dst = append(dst, c)
 		} else {
-			fmt.Fprintf(&b, `\x%02x`, c)
+			dst = append(dst, '\\', 'x', hex[c>>4], hex[c&0xf])
 		}
 	}
-	return b.String()
+	return dst
 }

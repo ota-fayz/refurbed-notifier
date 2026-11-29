@@ -22,3 +22,7 @@
 
 - [ ] `go vet`, `go test ./...` and `go test -race ./...` pass on Go 1.26 and 1.27.
 - [ ] Runtime code uses the standard library only.
+
+## Comments
+
+**2026-11-29: the SIGPIPE sink is already installed (ticket 13).** With the owner's approval, ticket 13 brought `installSIGPIPESink()` forward into `main.go`, exactly as §4.9 and AD10 DR7 specify, because its EPIPE subprocess tests (EXE-R6, EXE-X5) need it. The subprocess harness child calls it first, as `main` does. This ticket still owns EXE-G5 and must verify it with `TestSubprocess_OtherSignalsUntouched`, the SIGPIPE case included. No criterion or box changed.

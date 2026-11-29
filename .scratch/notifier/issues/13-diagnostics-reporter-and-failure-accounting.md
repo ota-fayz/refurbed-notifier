@@ -21,3 +21,82 @@
 
 - [ ] `go vet`, `go test ./...` and `go test -race ./...` pass on Go 1.26 and 1.27.
 - [ ] Runtime code uses the standard library only.
+
+## Comments
+
+**2026-11-29: implemented and verified locally; committed on main, not pushed; CI pending.** Status stays `ready-for-agent` and the boxes stay unchecked until GitHub Actions passes.
+
+**Scope.** `report` now follows §4.14 for everything except the kinds and fields later tickets add:
+- `Record` holds fixed-size copies (`excerpt [64]byte`, `cause [512]byte`), so a queued record never retains or aliases a message (AD10 DR1).
+- `Offer` counts every record offered.
+- The single writer renders each line into one reusable 1 KiB buffer and makes one `Write` per line. Before each record it checks the flush window (F = 1 s from `Snapshot.FinalizeStart`, AD10 DR6). It counts each record exactly once: emitted, write-suppressed (any error, or `n < len`), or flush-suppressed. Then it attempts the summary in one `Write`, ignoring errors.
+- `Finalize` returns `Stats`. `details_suppressed` is enqueue + write + flush.
+- The escaped cause is cut to ≤ 512 bytes at an escape boundary. Before, the raw cause was cut and then escaped, which could reach 2 KiB. A status code without standard text renders as `status 599`, with no trailing space.
+- Left for later tickets: the TooLarge and InvalidEncoding kinds and `invalid_encoding` (14); `Snapshot.Signal`, `Interrupted`, `Cause` and the `shutdown=` and `drain=` fields (16, 17).
+
+**SIGPIPE sink, brought forward from ticket 17 with the owner's approval.** EXE-R6 and EXE-X5 write to a pipe whose read end is closed. Without the sink, Go kills the process with SIGPIPE on the first write to fd 2, so those tests can't pass. `main.go` now installs `installSIGPIPESink()` exactly as §4.9 and DR7 specify: `signal.Notify` on a never-read 1-element channel, never stopped, before any output. The harness child calls it first, as `main` does. Ticket 17 still owns EXE-G5 and verifies it (`TestSubprocess_OtherSignalsUntouched`).
+
+**Tests** (seams approved in §5.4: the pure render, the `Reporter` under `synctest` with scripted writers and real `Failure` values, and subprocess `notify`):
+
+| Criterion | Test |
+| --- | --- |
+| EXE-R1 | `TestReporter_HandlerNeverWaits`: the writer goroutine is blocked forever in its first `Write`. 16 goroutines make 16 032 more `Handle` calls, and every one returns with no fake time passing. The counts are exact (Cat1 5 345, Cat2 5 344, not attempted 5 344). After release: offered 16 033, emitted 2 049 (the one being written plus the 2 048 queued), enqueue-suppressed 13 984. `TestSubprocess_UnreadStderr`: stderr is a pipe nobody reads and the receiver answers 500. Each of 5 000 lines reaches the receiver exactly once while stderr is unread. Once it is read, the child exits 1, and the summary has `failed_status=5000`, `delivered=0` and `details_suppressed` > 0. |
+| EXE-R3 | `TestReporter_DetailAccounting`, with exact `Stats` and the summary's `details_suppressed` in each case. **Queue overflow:** 2 549 offered, 2 049 emitted, 500 suppressed, and the newest are the ones dropped. **Write errors:** both `(0, err)` and `(len, err)`. **Short writes:** `n < len` with no error. **Flush expiry:** 250 ms writes; with F counted from now, 4 emitted and 6 flush-suppressed (no write begins at exactly 1 s); from a FinalizeStart 500 ms earlier, 2 and 8. The summary is still written, and `Finalize` takes exactly the detail writes already begun plus the summary write. |
+| EXE-R4 | `TestRender_ExcerptBoundedEscaped`: exact lines for every kind. Exactly 64 bytes isn't truncated; 65 bytes gets `...`; 100 000 bytes of 0xff gives 64 escapes. `"`, `\`, control bytes, DEL and UTF-8 are escaped. The library prefix is dropped from transport causes. A 600-byte binary cause is cut to 509 bytes, before a half escape. The worst case of every kind stays ≤ 1 KiB, and the record doesn't alias the message. |
+| EXE-R5 | `TestSubprocess_StdoutEmptySummaryOnStderr`: with 20 lines all 200, exit 0, stdout empty, and stderr is exactly the summary. With all 503, exit 1, stdout empty, 20 status-503 detail lines, then the summary. |
+| EXE-R6 | `TestReporter_OutputFailureNoEffect`: with a broken pipe (EPIPE), a closed file and an EIO writer, the delivery counts and offered total match a working stderr, and only emitted becomes write-suppressed. `TestSubprocess_ClosedStderr`: stderr's read end is closed. The child isn't killed, exits by itself with the same status (0 when all succeed, 1 when all fail), and every line reaches the receiver once. |
+| EXE-X5 | `TestSubprocess_DiagnosticsDoNotChangeStatus`: in both the all-succeed and all-fail scenarios, a working stderr, a closed one, and one left unread until every request arrived (details suppressed) all give the same exit status. |
+
+**Harness:**
+- `startChild` takes options, the only one being `withStderr(f)` for a pipe nobody reads or one with a closed read end. `newStatusCollector` answers with a fixed status and counts requests.
+- `unreadStderr` waits for its copy to finish, because `cmd.Wait` doesn't wait for one from an `*os.File` stderr.
+- `realFailures` gets one `Failure` of each kind from a real client against `httptest`, in real time, outside any bubble: a 500; a closed listener; and a queued message left by a cancelled `Close` while the receiver hangs. The values are plain data and can be reused.
+
+**Verification** (Go 1.26.11 and 1.27.4): all of these pass:
+- gofmt, vet, build;
+- `go test ./...`;
+- `-race` × 3;
+- 20 repeated runs;
+- the report tests 50 times, and 20 times under `-race`;
+- the four ticket-13 subprocess tests 10 times;
+- LANG-1/2/3.
+
+**Mutation check** (Go 1.26.11, temporary edits to `report.go` and `main.go`, all restored, all `./cmd/notify/...` tests). All 18 real mutations were caught, and the no-op control passed.
+
+| # | Mutation | Caught by |
+| --- | --- | --- |
+| 1 | `Offer` blocks when the queue is full | DetailAccounting, UnreadStderr, DiagnosticsDoNotChangeStatus |
+| 2 | `Offer` doesn't count offered | all three reporter tests |
+| 3 | a short write counted as emitted | DetailAccounting (short writes) |
+| 4 | a write error with `n == len` counted as emitted | DetailAccounting (write errors) |
+| 5 | a detail write may begin at exactly F | DetailAccounting (both flush cases) |
+| 6 | F counted from when the snapshot arrives, not `FinalizeStart` | DetailAccounting (both flush cases) |
+| 7 | no flush window | DetailAccounting (both flush cases) |
+| 8 | no summary after a write error | DetailAccounting (write errors, short writes) |
+| 9 | `details_suppressed` leaves out flush suppression | DetailAccounting (both flush cases) |
+| 10 | a full queue drops the oldest record | DetailAccounting (overflow), HandlerNeverWaits |
+| 11 | the escaped cause is not cut | Render (cause cut, 1 KiB bound) |
+| 12 | the cause is cut in the middle of an escape | Render (cause cut) |
+| 13 | a 64-byte message is marked truncated | Render |
+| 14 | `"` not escaped | Render |
+| 15 | DEL and high bytes not escaped | Render |
+| 16 | the writer stops at the first write error | DetailAccounting, OutputFailureNoEffect |
+| 17 | no SIGPIPE sink | ClosedStderr, DiagnosticsDoNotChangeStatus (the child ends by SIGPIPE) |
+| 18 | transport causes keep the `notifier: ` prefix | Render |
+
+The first run had one survivor, #4: every failing writer returned `n = 0`. The write-errors case now also returns `(len(p), err)`, which `io.Writer` allows.
+
+**Review** (standards and spec axes). Fixed:
+- the harness child installs the sink before any output, harness errors included (ADR-0011, DR7);
+- glossary: "message" rather than "payload" in new comments and test names;
+- `TestReporter_OutputFailureNoEffect` runs in fake time, so a slow machine can't push details past F;
+- the per-category counts in HandlerNeverWaits are now exact;
+- the unread-stderr tests wait for the copy before reading the summary;
+- the scripted writer is now `scriptedStderr`, so it isn't confused with the writer goroutine;
+- `started` takes any `io.Writer`;
+- the repeated child setup became `startLines`;
+- the status-without-text rendering has a test.
+
+Kept: the `childOption` variadic, which leaves the existing `startChild` callers unchanged.
+
+**Open documentation question, for the owner** (no code impact). AD10 DR5 steps 3–4 and ADR-0010 close the detail channel and *then* hand over the final snapshot. Spec §4.14 `Finalize` sends the snapshot first (`final <- s`, then `close(ch)`). The code has followed §4.14 since ticket 11. Both orders are safe: the writer either finds the snapshot already waiting when `ch` closes, or blocks until it arrives. One of the documents should be brought in line with the other. I haven't edited either.
