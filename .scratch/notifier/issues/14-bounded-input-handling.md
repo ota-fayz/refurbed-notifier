@@ -4,7 +4,7 @@
 
 **Blocked by:** 12 (Tick semantics and queue-full retention), 13 (Diagnostics reporter and failure accounting)
 
-**Status:** ready-for-agent
+**Status:** completed
 
 **Spec:** `.scratch/notifier/spec.md` §4.11, §4.13, §4.14, §5.10
 
@@ -12,21 +12,21 @@
 
 ## Acceptance criteria
 
-- [ ] **EXE-L1**: **Size boundary** (D21): a line of exactly S bytes is submitted; S+1 is reported as too large. *Verified by:* U `TestLineReader_SizeBoundary`
-- [ ] **EXE-L2**: **Reading continues after an overlong line** (D21): memory stays bounded and later lines are still processed. *Verified by:* U `TestLineReader_OverlongContinues` (1 GiB generator; `TotalAlloc` delta < 4·(S + R)) + U `TestLineReader_AssemblyCapacityBound` (§5.10)
-- [ ] **EXE-L3**: **Overlong final line** (D21): an overlong line ending at EOF without LF is reported, then natural completion follows. *Verified by:* U `TestLineReader_OverlongFinal` + Us `TestLoop_OverlongFinalThenCompletion`
-- [ ] **EXE-L5**: **Single classification** (D21): an overlong line containing invalid UTF-8 counts only as too large. *Verified by:* U `TestLineReader_OverlongInvalidIsTooLargeOnly`
-- [ ] **EXE-B1**: **Continuous reading** (D15): stdin is read independently of ticks; a pipe writer keeps making progress. *Verified by:* Us `TestLoop_ContinuousReading` (`io.Pipe` writer progresses under a long I)
-- [ ] **EXE-B2**: **Bounded pending input** (D15, AD7): with an endless fast stream and a stalled library, pending input stays within its budget. *Verified by:* Us `TestLoop_BoundedPendingInput` (empty, 100 B, and max-S lines; writer durably blocked)
-- [ ] **EXE-E4**: **Read error** (D17): a non-EOF stdin error is reported and counted once; buffered lines still drain; a partial line is discarded and flagged. *Verified by:* Us `TestLoop_ReadErrorDrainsBuffered` (`iotest.ErrReader` after complete lines: all submitted and drained, `read_errors=1`) + U `TestLineReader_ReadErrorDiscardsPartialLine` (`"a\nbc"` + error → `a`, then ReadError{PartialLineDiscarded: true}; also mid-overlong; also error right after LF → `false`)
-- [ ] **EXE-A4**: **Too large is reported and skipped** (D16): an escaped, truncated detail is written and processing continues. *Verified by:* U (reader path) + Us `TestLoop_LibraryTooLargeSkippedContinues` (defensive path) + S exit 1
-- [ ] **EXE-X2**: **Exit 1** (D20, D21): non-2xx, timeout, too large, invalid UTF-8 and read error each give exit 1 on their own. *Verified by:* S `TestSubprocess_Exit1Cases` (non-2xx, timeout, too large, invalid UTF-8, read error via a closed-fd trick or a child-side faulty reader marker)
+- [x] **EXE-L1**: **Size boundary** (D21): a line of exactly S bytes is submitted; S+1 is reported as too large. *Verified by:* U `TestLineReader_SizeBoundary`
+- [x] **EXE-L2**: **Reading continues after an overlong line** (D21): memory stays bounded and later lines are still processed. *Verified by:* U `TestLineReader_OverlongContinues` (1 GiB generator; `TotalAlloc` delta < 4·(S + R)) + U `TestLineReader_AssemblyCapacityBound` (§5.10)
+- [x] **EXE-L3**: **Overlong final line** (D21): an overlong line ending at EOF without LF is reported, then natural completion follows. *Verified by:* U `TestLineReader_OverlongFinal` + Us `TestLoop_OverlongFinalThenCompletion`
+- [x] **EXE-L5**: **Single classification** (D21): an overlong line containing invalid UTF-8 counts only as too large. *Verified by:* U `TestLineReader_OverlongInvalidIsTooLargeOnly`
+- [x] **EXE-B1**: **Continuous reading** (D15): stdin is read independently of ticks; a pipe writer keeps making progress. *Verified by:* Us `TestLoop_ContinuousReading` (`io.Pipe` writer progresses under a long I)
+- [x] **EXE-B2**: **Bounded pending input** (D15, AD7): with an endless fast stream and a stalled library, pending input stays within its budget. *Verified by:* Us `TestLoop_BoundedPendingInput` (empty, 100 B, and max-S lines; writer durably blocked)
+- [x] **EXE-E4**: **Read error** (D17): a non-EOF stdin error is reported and counted once; buffered lines still drain; a partial line is discarded and flagged. *Verified by:* Us `TestLoop_ReadErrorDrainsBuffered` (`iotest.ErrReader` after complete lines: all submitted and drained, `read_errors=1`) + U `TestLineReader_ReadErrorDiscardsPartialLine` (`"a\nbc"` + error → `a`, then ReadError{PartialLineDiscarded: true}; also mid-overlong; also error right after LF → `false`)
+- [x] **EXE-A4**: **Too large is reported and skipped** (D16): an escaped, truncated detail is written and processing continues. *Verified by:* U (reader path) + Us `TestLoop_LibraryTooLargeSkippedContinues` (defensive path) + S exit 1
+- [x] **EXE-X2**: **Exit 1** (D20, D21): non-2xx, timeout, too large, invalid UTF-8 and read error each give exit 1 on their own. *Verified by:* S `TestSubprocess_Exit1Cases` (non-2xx, timeout, too large, invalid UTF-8, read error via a closed-fd trick or a child-side faulty reader marker)
 
 ## Done when
 
-- [ ] `TestLineReader_AssemblyCapacityBound` and `TestLineReader_ReadErrorDiscardsPartialLine` pass (§5.10).
-- [ ] `go vet`, `go test ./...` and `go test -race ./...` pass on Go 1.26 and 1.27.
-- [ ] Runtime code uses the standard library only.
+- [x] `TestLineReader_AssemblyCapacityBound` and `TestLineReader_ReadErrorDiscardsPartialLine` pass (§5.10).
+- [x] `go vet`, `go test ./...` and `go test -race ./...` pass on Go 1.26 and 1.27.
+- [x] Runtime code uses the standard library only.
 
 ## Comments
 
@@ -143,3 +143,26 @@ Kept:
 - The two `excerptLimit` constants: each package owns its own bound.
 
 **Note for the owner (no change made).** In the defensive library-too-large path, the record carries the line's own length and S. If the library ever refused a line within S, the detail would read `line too large: 74 bytes exceeds max 1024`, as the test pins. That follows §4.13 ("pop; release; `tooLarge++`; `Offer`") and the §4.14 format literally. The path can't be reached while the library's limit is the same S, which `run` ensures.
+
+**2026-11-29: CI green; ticket completed.**
+- Commit on origin/main: `a3b66bc`, "Bound stdin: size limit, discard mode, UTF-8, pending budget (ticket 14)".
+- GitHub Actions run #22 (attempt 1) for `a3b66bc`: https://github.com/ota-fayz/refurbed-notifier/actions/runs/46280516405.
+- All four jobs succeeded, with all 15 steps green in each (gofmt, vet, build, test, race, LANG-1/2/3):
+  - ubuntu-latest / Go 1.26.x
+  - ubuntu-latest / Go 1.27.x
+  - macos-latest / Go 1.26.x
+  - macos-latest / Go 1.27.x
+  
+  The Ubuntu jobs confirm on Linux that a directory as stdin fails the real read with "is a directory" (EXE-X2's read-error case).
+- Checked, 12 boxes in all:
+  - all 9 acceptance criteria: EXE-L1, EXE-L2, EXE-L3, EXE-L5, EXE-B1, EXE-B2, EXE-E4, EXE-A4, EXE-X2;
+  - all 3 Done-when items.
+- **Input memory bound, verified:** `TestLineReader_OverlongContinues` reads a 1 GiB line with a `TotalAlloc` delta below 4·(S + R), where S = 4096 and R = 64 KiB. `TestLineReader_AssemblyCapacityBound` keeps `cap(acc) ≤ S + 1` after every `Next`, across all ten S values, seven inputs and three read patterns (SD13).
+- **Read credits and the pending budget, verified:**
+  - `TestLoop_ContinuousReading`: 1000 pipe writes complete and are committed under a 1 h interval, before any tick.
+  - `TestLoop_BoundedPendingInput`:
+    - The committed lines stay ≤ P = max(1 MiB, S + 64). Reading stops only when one more line of S bytes would not fit.
+    - The writer is durably blocked, at most one 64 KiB read-ahead and one held event ahead of the committed lines.
+    - Every line is admitted once the library accepts again.
+    - It covers empty, 100-byte and S-byte lines, and S = 2 MiB.
+- The local verification and the mutation results above are unchanged: all 31 real mutations caught (including the first-run survivor I15, and A2 and A4 with the bounded wait), and the no-op control passed. EXE-L4's own tests and the exit-130 case stay with ticket 16. The owner note on the defensive too-large wording is unchanged.
