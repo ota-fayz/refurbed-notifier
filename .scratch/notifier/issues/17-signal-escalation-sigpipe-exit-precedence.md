@@ -26,3 +26,11 @@
 ## Comments
 
 **2026-11-29: the SIGPIPE sink is already installed (ticket 13).** With the owner's approval, ticket 13 brought `installSIGPIPESink()` forward into `main.go`, exactly as §4.9 and AD10 DR7 specify, because its EPIPE subprocess tests (EXE-R6, EXE-X5) need it. The subprocess harness child calls it first, as `main` does. This ticket still owns EXE-G5 and must verify it with `TestSubprocess_OtherSignalsUntouched`, the SIGPIPE case included. No criterion or box changed.
+
+**2026-11-29: the signal state machine is already in place (ticket 16).** With the owner's approval, ticket 16 implemented all of §4.13's `onSignal` and `finish`, and `ExitCode(first, failures)`, with tests only for its own criteria:
+- the second signal cancels with "second signal";
+- the third and later are ignored;
+- `finish` drains queued signals, which then only record the first type;
+- 130 and 143 take precedence over any failure.
+
+This ticket's tests run against that code. One gap from ticket 16's mutation check belongs here: removing `finish`'s drain of queued signals goes unnoticed today. It only matters when a signal is queued as `Close` returns, and EXE-X4 / EXE-G3 should cover that case: the first signal must still decide the status. No criterion or box changed.

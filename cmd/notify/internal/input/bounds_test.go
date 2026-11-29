@@ -273,3 +273,36 @@ func TestLineReader_ReadErrorDiscardsPartialLine(t *testing.T) {
 		})
 	}
 }
+
+// EXE-L4 (D21 L5): a line within S that is not valid UTF-8 is one invalid-
+// encoding event: its length, the offset of the first invalid byte, and its
+// first 64 bytes as the excerpt. Valid multi-byte text, U+FFFD included, is
+// a line.
+func TestLineReader_InvalidUTF8(t *testing.T) {
+	const s = 100
+	for _, c := range []struct {
+		name, in string
+		offset   int
+	}{
+		{"a lone continuation byte", "ab\x80cd", 2},
+		{"a truncated two-byte sequence at the end", "abc\xc3", 3},
+		{"a truncated three-byte sequence", "\xe2\x82x", 0},
+		{"an overlong encoding of NUL", "x\xc0\x80", 1},
+		{"a UTF-16 surrogate", "é\xed\xa0\x80", 2},
+		{"above U+10FFFF", "\xf4\x90\x80\x80", 0},
+		{"0xFF after valid text", "héllo\xff", 6},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			assertEvents(t, s, c.in+"\nnext\n", []event{invalid(c.in, int64(len(c.in)), c.offset), line("next")})
+		})
+	}
+	t.Run("the excerpt is the first 64 bytes", func(t *testing.T) {
+		long := strings.Repeat("a", 70) + "\xff"
+		assertEvents(t, s, long+"\n", []event{invalid(long[:64], 71, 70)})
+	})
+	t.Run("valid text is a line", func(t *testing.T) {
+		for _, ok := range []string{"héllo wörld", "日本語", "emoji 😀", "replacement � char"} {
+			assertEvents(t, s, ok+"\n", []event{line(ok)})
+		}
+	})
+}

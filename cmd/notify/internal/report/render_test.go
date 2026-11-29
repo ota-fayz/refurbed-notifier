@@ -3,6 +3,7 @@ package report
 import (
 	"bytes"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -154,15 +155,31 @@ func TestRender_ExcerptBoundedEscaped(t *testing.T) {
 	})
 }
 
-// EXE-R5 (D19, D21): the summary reports every counter, invalid_encoding
-// included, in the spec §4.14 format.
+// EXE-R5 (D19, D21, D24): the summary reports every counter, invalid_encoding
+// included, then the first shutdown signal and how the drain ended, in the
+// spec §4.14 format.
 func TestRender_Summary(t *testing.T) {
-	var out bytes.Buffer
-	r := New(&out)
-	r.Start()
-	r.Finalize(Snapshot{Admitted: 5, TooLarge: 2, InvalidEncoding: 3, NotSubmitted: 4, ReadErrors: 1})
-	want := "notify: summary: delivered=5 failed_status=0 failed_transport=0 not_attempted=0 too_large=2 invalid_encoding=3 not_submitted=4 read_errors=1 details_suppressed=0 shutdown=none drain=completed\n"
-	if out.String() != want {
-		t.Errorf("got  %s\nwant %s", out.String(), want)
+	const counts = "notify: summary: delivered=5 failed_status=0 failed_transport=0 not_attempted=0 too_large=2 invalid_encoding=3 not_submitted=4 read_errors=1 details_suppressed=0 "
+	for _, c := range []struct {
+		name string
+		s    Snapshot
+		want string
+	}{
+		{"no signal", Snapshot{}, "shutdown=none drain=completed"},
+		{"SIGINT, drain completed", Snapshot{Signal: syscall.SIGINT}, "shutdown=SIGINT drain=completed"},
+		{"SIGTERM, grace expired", Snapshot{Signal: syscall.SIGTERM, Interrupted: true, Cause: "grace period expired"}, `shutdown=SIGTERM drain=interrupted cause="grace period expired"`},
+		{"SIGINT, second signal", Snapshot{Signal: syscall.SIGINT, Interrupted: true, Cause: "second signal"}, `shutdown=SIGINT drain=interrupted cause="second signal"`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var out bytes.Buffer
+			r := New(&out)
+			r.Start()
+			s := c.s
+			s.Admitted, s.TooLarge, s.InvalidEncoding, s.NotSubmitted, s.ReadErrors = 5, 2, 3, 4, 1
+			r.Finalize(s)
+			if want := counts + c.want + "\n"; out.String() != want {
+				t.Errorf("got  %s\nwant %s", out.String(), want)
+			}
+		})
 	}
 }

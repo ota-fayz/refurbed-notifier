@@ -16,9 +16,10 @@ const module = "github.com/ota-fayz/refurbed-notifier"
 // EXE-F1 (spec §4.1): the executable uses the library only through its public
 // API, with the dependency directions the spec fixes. Each package imports
 // only the module packages listed for it, and names only the listed library
-// identifiers: app uses the three admission sentinels and never names
-// *notifier.Client; report uses the public failure types; cli uses Config
-// and the Default* constants; input and schedule don't import the library.
+// identifiers: app uses the three admission sentinels and ErrInterrupted
+// (whether Close's drain was interrupted), and never names *notifier.Client;
+// report uses the public failure types; cli uses Config and the Default*
+// constants; input and schedule don't import the library.
 // (Unexported library identifiers can't compile outside the package.)
 func TestImports_PublicAPIOnly(t *testing.T) {
 	type rule struct {
@@ -32,7 +33,7 @@ func TestImports_PublicAPIOnly(t *testing.T) {
 	internal := func(p string) string { return "cmd/notify/internal/" + p }
 	rules := map[string]rule{
 		".":                 {[]string{"", internal("app"), internal("cli"), internal("input"), internal("report"), internal("schedule")}, anyExported},
-		"internal/app":      {[]string{"", internal("input"), internal("report"), internal("schedule")}, only("ErrQueueFull", "ErrClosed", "ErrMessageTooLarge")},
+		"internal/app":      {[]string{"", internal("input"), internal("report"), internal("schedule")}, only("ErrQueueFull", "ErrClosed", "ErrMessageTooLarge", "ErrInterrupted")},
 		"internal/report":   {[]string{""}, only("Failure", "HTTPStatusError", "TransportError", "ErrNotAttempted")},
 		"internal/cli":      {[]string{""}, func(n string) bool { return n == "Config" || strings.HasPrefix(n, "Default") }},
 		"internal/input":    {nil, only()},

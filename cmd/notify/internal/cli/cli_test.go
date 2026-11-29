@@ -82,10 +82,10 @@ func TestCLI_TuningPassThrough(t *testing.T) {
 	}
 }
 
-// EXE-X3 (D23 C4): --grace-period takes a duration, defaults to 8s,
-// accepts 0, and rejects negatives. Only the parsing: EXE-C3's behaviour,
-// and its TestCLI_GracePeriod, are ticket 16's.
-func TestCLI_GracePeriodParsing(t *testing.T) {
+// EXE-C3, EXE-X3 (D23 C4): --grace-period takes a duration, defaults to 8s,
+// accepts 0, and rejects negatives. That 0 interrupts the drain at the first
+// signal is TestLoop_GraceZero.
+func TestCLI_GracePeriod(t *testing.T) {
 	for _, c := range []struct {
 		args []string
 		want time.Duration

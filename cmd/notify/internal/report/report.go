@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	notifier "github.com/ota-fayz/refurbed-notifier"
@@ -65,6 +67,9 @@ type DeliveryCounts struct{ Cat1, Cat2, NotAttempted uint64 }
 // Snapshot is the run's final state, rendered as the summary.
 type Snapshot struct {
 	Admitted, TooLarge, InvalidEncoding, NotSubmitted, ReadErrors uint64
+	Signal                                                        os.Signal // the first shutdown signal; nil if none
+	Interrupted                                                   bool      // the drain was interrupted
+	Cause                                                         string    // why: "grace period expired" or "second signal"
 	FinalizeStart                                                 time.Time
 }
 
@@ -269,9 +274,23 @@ func appendCause(dst []byte, cause []byte) []byte {
 func (r *Reporter) summary(s Snapshot) string {
 	dc := r.DeliveryCounts()
 	delivered := s.Admitted - dc.Cat1 - dc.Cat2 - dc.NotAttempted
-	// shutdown and drain are fixed until the tickets that add signals (16, 17).
-	return fmt.Sprintf("summary: delivered=%d failed_status=%d failed_transport=%d not_attempted=%d too_large=%d invalid_encoding=%d not_submitted=%d read_errors=%d details_suppressed=%d shutdown=none drain=completed",
-		delivered, dc.Cat1, dc.Cat2, dc.NotAttempted, s.TooLarge, s.InvalidEncoding, s.NotSubmitted, s.ReadErrors, r.enqueueSuppressed.Load()+r.writeSuppressed+r.flushSuppressed)
+	shutdown := "none"
+	switch s.Signal {
+	case syscall.SIGINT:
+		shutdown = "SIGINT"
+	case syscall.SIGTERM:
+		shutdown = "SIGTERM"
+	}
+	drain := "completed"
+	if s.Interrupted {
+		drain = "interrupted"
+		if s.Cause != "" {
+			drain += fmt.Sprintf(" cause=%q", s.Cause)
+		}
+	}
+	return fmt.Sprintf("summary: delivered=%d failed_status=%d failed_transport=%d not_attempted=%d too_large=%d invalid_encoding=%d not_submitted=%d read_errors=%d details_suppressed=%d shutdown=%s drain=%s",
+		delivered, dc.Cat1, dc.Cat2, dc.NotAttempted, s.TooLarge, s.InvalidEncoding, s.NotSubmitted, s.ReadErrors, r.enqueueSuppressed.Load()+r.writeSuppressed+r.flushSuppressed,
+		shutdown, drain)
 }
 
 // appendEscaped appends b with printable ASCII except " and \ as is and

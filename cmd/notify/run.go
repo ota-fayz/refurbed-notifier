@@ -4,6 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"os/signal"
+	"syscall"
 
 	notifier "github.com/ota-fayz/refurbed-notifier"
 	"github.com/ota-fayz/refurbed-notifier/cmd/notify/internal/app"
@@ -37,13 +40,17 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	maxLine := effectiveSize(cfg.MaxMessageSize)
 
+	// The run phase: from here, SIGINT and SIGTERM shut down gracefully
+	// (AD9 §1). The channel is never stopped.
+	sig := make(chan os.Signal, 2)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 	rep.Start()
 	if subprocessHooks.runPhase != nil {
 		subprocessHooks.runPhase()
 	}
 	res := app.Run(app.Deps{
-		Notifier: client, Diagnostics: rep, Input: stdin,
-		Interval: opts.Interval, MaxLine: maxLine, OnCommit: subprocessHooks.onCommit,
+		Notifier: client, Diagnostics: rep, Input: stdin, Signals: sig,
+		Interval: opts.Interval, Grace: opts.Grace, MaxLine: maxLine, OnCommit: subprocessHooks.onCommit,
 	})
 	rep.Finalize(res.Snapshot)
 	return res.ExitCode

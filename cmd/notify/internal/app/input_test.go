@@ -34,22 +34,24 @@ func runReported(t *testing.T, in io.Reader, maxLine int, s script) reported {
 	return reported{res, fake, strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")}
 }
 
-// summary returns the summary line.
-func (r reported) summary() string { return r.stderr[len(r.stderr)-1] }
-
-// details returns the detail lines, without the summary.
-func (r reported) details() []string { return r.stderr[:len(r.stderr)-1] }
-
 // assertStderr fails unless the details are exactly want and the summary
 // contains every field in fields.
 func (r reported) assertStderr(t *testing.T, want []string, fields ...string) {
 	t.Helper()
-	if got := r.details(); strings.Join(got, "\n") != strings.Join(want, "\n") {
-		t.Errorf("details:\n got %q\nwant %q", got, want)
+	assertStderrLines(t, r.stderr, want, fields...)
+}
+
+// assertStderrLines fails unless the detail lines of stderr are exactly want
+// and its summary, the last line, contains every field in fields.
+func assertStderrLines(t *testing.T, stderr, want []string, fields ...string) {
+	t.Helper()
+	details, summary := stderr[:len(stderr)-1], stderr[len(stderr)-1]
+	if strings.Join(details, "\n") != strings.Join(want, "\n") {
+		t.Errorf("details:\n got %q\nwant %q", details, want)
 	}
 	for _, f := range fields {
-		if !strings.Contains(" "+r.summary()+" ", " "+f+" ") {
-			t.Errorf("summary %q, want %s", r.summary(), f)
+		if !strings.Contains(" "+summary+" ", " "+f+" ") {
+			t.Errorf("summary %q, want %s", summary, f)
 		}
 	}
 }
@@ -103,6 +105,20 @@ func TestLoop_ReadErrorDrainsBuffered(t *testing.T) {
 		}
 		r.assertStderr(t, []string{"notify: stdin read error: read /dev/stdin: input/output error"},
 			"delivered=3", "read_errors=1")
+		if r.res.ExitCode != 1 {
+			t.Errorf("exit code %d, want 1", r.res.ExitCode)
+		}
+	})
+}
+
+// EXE-L4 (D21 L5): a line of invalid UTF-8 is reported with its escaped
+// excerpt, never submitted, counted, and makes the exit status 1; the lines
+// around it are delivered.
+func TestLoop_InvalidEncodingCountedExit1(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := runReported(t, strings.NewReader("ok\nbad\xff\"\nalso-ok\n"), 1024, nil)
+		assertCalls(t, r.fake.Calls(), []call{{I, "ok", nil}, {I, "also-ok", nil}})
+		r.assertStderr(t, []string{`notify: invalid UTF-8 at byte 3; excerpt "bad\xff\x22"`}, "delivered=2", "invalid_encoding=1")
 		if r.res.ExitCode != 1 {
 			t.Errorf("exit code %d, want 1", r.res.ExitCode)
 		}

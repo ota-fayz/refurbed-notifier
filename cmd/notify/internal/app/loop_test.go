@@ -4,9 +4,11 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -63,13 +65,17 @@ const maxCalls = 1000
 type fakeNotifier struct {
 	start  time.Time
 	script script
+	// drain is how long Close takes to drain when its context is not
+	// cancelled first; 0 returns at once.
+	drain time.Duration
 
 	mu                sync.Mutex
 	calls             []call
 	attempts          map[string]int
 	active, maxActive int
 	closes            int
-	closedAt          time.Duration
+	closedAt          time.Duration // when the last Close began
+	closeEnd          time.Duration // when it returned
 }
 
 func newFakeNotifier(s script) *fakeNotifier {
@@ -96,12 +102,37 @@ func (f *fakeNotifier) Notify(m []byte) error {
 	return st.err
 }
 
+// Close drains for f.drain of fake time, or until ctx is done: it then
+// returns an error matching notifier.ErrInterrupted and ctx's cause, as the
+// library's Close does.
 func (f *fakeNotifier) Close(ctx context.Context) error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.closes++
 	f.closedAt = time.Since(f.start)
-	return nil
+	drain := f.drain
+	f.mu.Unlock()
+
+	var err error
+	if drain > 0 {
+		t := time.NewTimer(drain)
+		defer t.Stop()
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+			err = fmt.Errorf("%w: %w", notifier.ErrInterrupted, context.Cause(ctx))
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closeEnd = time.Since(f.start)
+	return err
+}
+
+// CloseEnd returns the fake time at which the last Close returned.
+func (f *fakeNotifier) CloseEnd() time.Duration {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.closeEnd
 }
 
 // Closes returns how many times Close was called, and the fake time of the
@@ -317,12 +348,21 @@ func TestLoop_SubmitsOnlyAtTicks(t *testing.T) {
 	})
 }
 
-// D20 (without signals, which later tickets add): no failure is exit 0, any
-// failure is exit 1.
+// D20, D24: without a signal, no failure is exit 0 and any failure exit 1;
+// the first shutdown signal decides the status whatever failed: SIGINT 130,
+// SIGTERM 143.
 func TestExitCode(t *testing.T) {
-	for failures, want := range map[uint64]int{0: 0, 1: 1, 3: 1} {
-		if got := ExitCode(failures); got != want {
-			t.Errorf("ExitCode(%d) = %d, want %d", failures, got, want)
+	for _, c := range []struct {
+		first    os.Signal
+		failures uint64
+		want     int
+	}{
+		{nil, 0, 0}, {nil, 1, 1}, {nil, 3, 1},
+		{syscall.SIGINT, 0, 130}, {syscall.SIGINT, 5, 130},
+		{syscall.SIGTERM, 0, 143}, {syscall.SIGTERM, 5, 143},
+	} {
+		if got := ExitCode(c.first, c.failures); got != c.want {
+			t.Errorf("ExitCode(%v, %d) = %d, want %d", c.first, c.failures, got, c.want)
 		}
 	}
 }
