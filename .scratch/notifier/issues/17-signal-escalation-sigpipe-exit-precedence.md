@@ -4,24 +4,24 @@
 
 **Blocked by:** 16 (Graceful shutdown on the first signal)
 
-**Status:** ready-for-agent
+**Status:** completed
 
 **Spec:** `.scratch/notifier/spec.md` §4.9, §4.13, §4.14, §5.4
 
 ## Acceptance criteria
 
-- [ ] **EXE-S2**: **Second SIGINT** (D18): interrupts at once, well before G; a third has no further effect. *Verified by:* Us `TestLoop_SecondSignalEscalates` + S
-- [ ] **EXE-S6**: **Idle pipe does not block shutdown** (D28): with a pipe writer that stays open and silent, SIGINT and SIGTERM still exit 130 and 143. *Verified by:* S `TestSubprocess_IdlePipeDoesNotBlockShutdown` (SIGINT and SIGTERM; `COMMITTED k` sync; exit 130/143; not_submitted = k)
-- [ ] **EXE-G2**: **Mixed escalation** (D24): SIGINT then SIGTERM and SIGTERM then SIGINT each escalate; a third signal does nothing. *Verified by:* S `TestSubprocess_MixedEscalation` (4 sequences + third signal)
-- [ ] **EXE-G3**: **First signal decides the status** (D24): SIGINT then SIGTERM exits 130; SIGTERM then SIGINT exits 143. *Verified by:* S `TestSubprocess_FirstSignalDecidesStatus`
-- [ ] **EXE-G5**: **Other signals untouched, except SIGPIPE** (D24 amended, AD10 DR7): only SIGINT and SIGTERM shut down; SIGPIPE is absorbed. *Verified by:* S `TestSubprocess_OtherSignalsUntouched` (SIGQUIT → exit 2 with goroutine dump; SIGHUP → terminated by signal; SIGPIPE → no shutdown, exit unchanged)
-- [ ] **EXE-X4**: **Signal exit codes take precedence** (D20, D24): one SIGINT gives 130 and one SIGTERM gives 143 in every outcome mix. *Verified by:* S `TestSubprocess_SignalExitPrecedence` (a–d × INT/TERM)
-- [ ] **EXE-R2**: **Exact accounting** (D19): mixed scenarios (2xx, non-2xx, timeout, too large, SIGINT with pending, read error) give exact counters. *Verified by:* E `TestE2E_ExactAccounting` (2xx, 500, timeout, too-large, SIGINT with pending, read error)
+- [x] **EXE-S2**: **Second SIGINT** (D18): interrupts at once, well before G; a third has no further effect. *Verified by:* Us `TestLoop_SecondSignalEscalates` + S
+- [x] **EXE-S6**: **Idle pipe does not block shutdown** (D28): with a pipe writer that stays open and silent, SIGINT and SIGTERM still exit 130 and 143. *Verified by:* S `TestSubprocess_IdlePipeDoesNotBlockShutdown` (SIGINT and SIGTERM; `COMMITTED k` sync; exit 130/143; not_submitted = k)
+- [x] **EXE-G2**: **Mixed escalation** (D24): SIGINT then SIGTERM and SIGTERM then SIGINT each escalate; a third signal does nothing. *Verified by:* S `TestSubprocess_MixedEscalation` (4 sequences + third signal)
+- [x] **EXE-G3**: **First signal decides the status** (D24): SIGINT then SIGTERM exits 130; SIGTERM then SIGINT exits 143. *Verified by:* S `TestSubprocess_FirstSignalDecidesStatus`
+- [x] **EXE-G5**: **Other signals untouched, except SIGPIPE** (D24 amended, AD10 DR7): only SIGINT and SIGTERM shut down; SIGPIPE is absorbed. *Verified by:* S `TestSubprocess_OtherSignalsUntouched` (SIGQUIT → exit 2 with goroutine dump; SIGHUP → terminated by signal; SIGPIPE → no shutdown, exit unchanged)
+- [x] **EXE-X4**: **Signal exit codes take precedence** (D20, D24): one SIGINT gives 130 and one SIGTERM gives 143 in every outcome mix. *Verified by:* S `TestSubprocess_SignalExitPrecedence` (a–d × INT/TERM)
+- [x] **EXE-R2**: **Exact accounting** (D19): mixed scenarios (2xx, non-2xx, timeout, too large, SIGINT with pending, read error) give exact counters. *Verified by:* E `TestE2E_ExactAccounting` (2xx, 500, timeout, too-large, SIGINT with pending, read error)
 
 ## Done when
 
-- [ ] `go vet`, `go test ./...` and `go test -race ./...` pass on Go 1.26 and 1.27.
-- [ ] Runtime code uses the standard library only.
+- [x] `go vet`, `go test ./...` and `go test -race ./...` pass on Go 1.26 and 1.27.
+- [x] Runtime code uses the standard library only.
 
 ## Comments
 
@@ -114,3 +114,31 @@ Kept:
 - `awaitStderr` beside `awaitHook` (different sources; the hooks need their EOF handling);
 - `drain` and `windDown` as two fake options;
 - the read-error line check in E2E_ExactAccounting (it pins the flag on the discarded partial line).
+
+**2026-11-29: CI green; ticket completed.**
+- Commit on origin/main: `ee0dc9e`, "Test signal escalation, SIGPIPE and exit-code precedence (ticket 17)".
+- GitHub Actions run #28 (attempt 1) for `ee0dc9e`: https://github.com/ota-fayz/refurbed-notifier/actions/runs/46292682122. Status and results were read from the GitHub API, not taken from the hand-off message, which arrived while the jobs were still running `go test -race`.
+- All four jobs succeeded, with all 15 steps green in each (gofmt, vet, build, test, race, LANG-1/2/3):
+  - ubuntu-latest / Go 1.26.x (job 141439631667)
+  - ubuntu-latest / Go 1.27.x (job 141439631437)
+  - macos-latest / Go 1.26.x (job 141439631671)
+  - macos-latest / Go 1.27.x (job 141439631624)
+- Checked, 9 boxes in all:
+  - all 7 acceptance criteria: EXE-S2, EXE-S6, EXE-G2, EXE-G3, EXE-G5, EXE-X4, EXE-R2;
+  - both Done-when items.
+- **Mutation results unchanged:**
+  - All 14 mutations in the table above were caught, at both seams where both apply. Rows "SIGQUIT and SIGHUP put on the shutdown channel, or ignored" are two mutations in one row.
+  - **No-op control** (Go 1.26.11, run 2026-11-29 after the commit, before marking completed, because the first mutation check had not included one): a no-op statement added to `app.go` (`onSignal`) and `run.go` (after the signal channel is made), then the new `app` and subprocess tests run. Both packages passed, and both files were restored.
+- **A20 stays a documented testing limitation:** removing `finish`'s drain of queued signals can't be caught at the agreed seams. The reasons are in the finding above:
+  - the parked loop's `select` takes any signal sent before `Close` returns;
+  - the drain matters only in a window where no seam runs.
+  
+  The drain stays as §4.13 `finish` step 2 requires.
+- **SIGPIPE sent by kill:**
+  - *macOS:* such a SIGPIPE never reaches `signal.Notify` channels (local probe, Go 1.26.11). So the kill-sent case of `TestSubprocess_OtherSignalsUntouched` cannot catch "SIGPIPE starts shutdown" there; the broken-stderr case catches it on macOS.
+  - *Linux CI:* the whole test, both SIGPIPE cases included, passes on both ubuntu cells. That shows the absorbed SIGPIPE starts no shutdown on Linux.
+  - *Not verified:* that the kill-sent case would also catch the mutation on Linux. CI runs the unmutated code, and no Linux mutation run was made (the Docker daemon was not running locally).
+- **Traceability check** (2026-11-29, a script over `docs/requirements.md` §2, spec §6 and every ticket's acceptance criteria):
+  - Requirements §2 and spec §6 hold the same 117 criteria.
+  - Each of the 117 is assigned to exactly one ticket, with none missing and none unknown. Ticket 02 (spikes) has no criteria.
+  - Ticket 17 holds the 7 above.
