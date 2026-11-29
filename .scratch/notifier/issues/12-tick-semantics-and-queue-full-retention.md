@@ -4,25 +4,25 @@
 
 **Blocked by:** 05 (Admission budget and refusals), 11 (Executable tracer bullet: `notify --url U < file` delivers and exits 0)
 
-**Status:** ready-for-agent
+**Status:** completed
 
 **Spec:** `.scratch/notifier/spec.md` §4.12, §4.13
 
 ## Acceptance criteria
 
-- [ ] **EXE-T2**: **No overlap** (D22): two ticks are never processed at the same time. *Verified by:* Us `TestLoop_TicksNeverOverlap`
-- [ ] **EXE-T3**: **Coalescing** (D22): ticks that fall due while one is processing coalesce into a single next tick on the anchored grid. *Verified by:* U `TestFirstBoundaryAfter` (exact, before, after, many missed, repeated overrun) + Us `TestLoop_Coalescing`
-- [ ] **EXE-T4**: **Snapshot boundary** (D22): lines arriving during a tick are submitted in a later tick. *Verified by:* Us `TestLoop_SnapshotBoundary`
-- [ ] **EXE-T5**: **No extra tick at the end** (D22): EOF with nothing pending and no tick running starts Close without waiting for a tick. *Verified by:* Us `TestLoop_NoExtraTickAtEOF`
-- [ ] **EXE-E2**: **EOF does not skip ticks or lose lines** (D17): every line is delivered even when input far exceeds the queue. *Verified by:* Us `TestLoop_EOFDoesNotSkipTicks` + E
-- [ ] **EXE-A1**: **No loss, no duplicates under queue-full** (D16): the multiset of delivered lines equals the input. *Verified by:* E `TestE2E_NoLossNoDuplicates` (Q = 2, C = 1, M = 500; multiset equality)
-- [ ] **EXE-A2**: **No busy retry** (D16): at most one queue-full per tick, and it is the tick's last Notify. *Verified by:* Us `TestLoop_AtMostOneQueueFullPerTick`
-- [ ] **EXE-A3**: **Retained order** (D16): retained lines resume on later ticks starting with the refused line, in order. *Verified by:* Us `TestLoop_RetainedOrder`
+- [x] **EXE-T2**: **No overlap** (D22): two ticks are never processed at the same time. *Verified by:* Us `TestLoop_TicksNeverOverlap`
+- [x] **EXE-T3**: **Coalescing** (D22): ticks that fall due while one is processing coalesce into a single next tick on the anchored grid. *Verified by:* U `TestFirstBoundaryAfter` (exact, before, after, many missed, repeated overrun) + Us `TestLoop_Coalescing`
+- [x] **EXE-T4**: **Snapshot boundary** (D22): lines arriving during a tick are submitted in a later tick. *Verified by:* Us `TestLoop_SnapshotBoundary`
+- [x] **EXE-T5**: **No extra tick at the end** (D22): EOF with nothing pending and no tick running starts Close without waiting for a tick. *Verified by:* Us `TestLoop_NoExtraTickAtEOF`
+- [x] **EXE-E2**: **EOF does not skip ticks or lose lines** (D17): every line is delivered even when input far exceeds the queue. *Verified by:* Us `TestLoop_EOFDoesNotSkipTicks` + E
+- [x] **EXE-A1**: **No loss, no duplicates under queue-full** (D16): the multiset of delivered lines equals the input. *Verified by:* E `TestE2E_NoLossNoDuplicates` (Q = 2, C = 1, M = 500; multiset equality)
+- [x] **EXE-A2**: **No busy retry** (D16): at most one queue-full per tick, and it is the tick's last Notify. *Verified by:* Us `TestLoop_AtMostOneQueueFullPerTick`
+- [x] **EXE-A3**: **Retained order** (D16): retained lines resume on later ticks starting with the refused line, in order. *Verified by:* Us `TestLoop_RetainedOrder`
 
 ## Done when
 
-- [ ] `go vet`, `go test ./...` and `go test -race ./...` pass on Go 1.26 and 1.27.
-- [ ] Runtime code uses the standard library only.
+- [x] `go vet`, `go test ./...` and `go test -race ./...` pass on Go 1.26 and 1.27.
+- [x] Runtime code uses the standard library only.
 
 ## Comments
 
@@ -96,3 +96,16 @@ Kept: `EOFDoesNotSkipTicks` builds its expected list in a loop. The loop follows
 - `runTick`'s defensive `ErrMessageTooLarge` branch counts the line but doesn't `Offer` a record, which §4.13 requires.
 - The reporter has no too-large record kind yet.
 - Ticket 14 owns this path: EXE-A4, `TestLoop_LibraryTooLargeSkippedContinues`.
+
+**2026-11-29: CI green; ticket completed.**
+- Commit on origin/main: `e94fab5`, "Pin tick semantics and queue-full retention with tests (ticket 12)".
+- GitHub Actions run #18 (attempt 1) for `e94fab5`: https://github.com/ota-fayz/refurbed-notifier/actions/runs/46243247249.
+- All four jobs succeeded, with all 15 steps green in each (gofmt, vet, build, test, race, LANG-1/2/3):
+  - ubuntu-latest / Go 1.26.x
+  - ubuntu-latest / Go 1.27.x
+  - macos-latest / Go 1.26.x
+  - macos-latest / Go 1.27.x
+- Checked, 10 boxes in all:
+  - all 8 acceptance criteria: EXE-T2, EXE-T3, EXE-T4, EXE-T5, EXE-E2, EXE-A1, EXE-A2, EXE-A3;
+  - both Done-when items.
+- The local verification and the mutation results above are unchanged: all 16 real mutations caught (including ticket 11's "relative ticks" survivor, #4), and the no-op control passed. The deferred too-large `Offer` path stays with ticket 14 (EXE-A4).
