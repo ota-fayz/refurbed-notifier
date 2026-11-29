@@ -798,6 +798,14 @@ _Example (EXE-T3):_ a tick at `+1I` runs until `+4.5I` → the boundaries `+2I`,
   - **Producers:** handler producers stop at step 1, and the loop at step 2. So step 3 can't race any send (no send-on-closed panic).
   - **Delivery counters:** final after step 1. **Input counters:** final at step 4. **Writer counters:** final only after step 5.
 - **The summary reflects all three final sources.** The writer-owned emitted/suppressed counts are **never** snapshotted before the writer has finished processing.
+- **Clarified 2026-11-29 (ticket 13): the order of steps 3 and 4.** The decision text above is kept as written. The implementation and spec §4.14 `Finalize` use the opposite order for these two steps, and that order is the adopted one:
+  1. hand the writer the final snapshot (`final <- s`, a channel of capacity 1, so the send never blocks);
+  2. close the detail channel exactly once;
+  3. the writer drains or suppresses every remaining record (DR6);
+  4. the writer attempts the summary as the last stderr write;
+  5. `Finalize` returns the final counters (`Stats`) once the writer is done.
+
+  The two orders are equivalent under the reporter lifecycle. Every producer has already stopped (steps 1–2), so neither order can race a send. The writer takes the snapshot either before it reaches the closed channel or right after, and in both cases it drains every record before it writes the summary. The flush window F starts from the snapshot's `FinalizeStart`, not from when the writer receives it, so the order doesn't change which records are suppressed either.
 
 **DR6: Final flush budget**
 - **F = 1 s** default best-effort detail-flush budget (internal; added to AD6's table).

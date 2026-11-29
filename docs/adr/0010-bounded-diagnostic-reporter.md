@@ -11,6 +11,8 @@ Status: accepted (AD10)
   4. a final snapshot is handed over;
   5. the remaining records are drained within a best-effort flush budget **F = 1 s**;
   6. the summary is written.
+
+  *Clarified 2026-11-29 (ticket 13):* the implementation and spec §4.14 swap steps 3 and 4. The final snapshot is handed over first (a channel of capacity 1, so this never blocks), then the channel is closed once. The writer drains the remaining records and writes the summary as the last stderr line, and `Finalize` returns the final counters. That order is the adopted one; the list above is kept as the original decision. The two are equivalent: the producers have already stopped, the writer drains every record before the summary in either order, and F is measured from the snapshot's `FinalizeStart`.
 - **SIGPIPE:** a dedicated SIGPIPE sink is registered **at process start**, so writes to a broken stdout or stderr return `EPIPE` instead of killing the process.
 
 **Why:** this is the only arrangement in which:

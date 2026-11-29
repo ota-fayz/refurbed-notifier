@@ -99,4 +99,13 @@ The first run had one survivor, #4: every failing writer returned `n = 0`. The w
 
 Kept: the `childOption` variadic, which leaves the existing `startChild` callers unchanged.
 
-**Open documentation question, for the owner** (no code impact). AD10 DR5 steps 3–4 and ADR-0010 close the detail channel and *then* hand over the final snapshot. Spec §4.14 `Finalize` sends the snapshot first (`final <- s`, then `close(ch)`). The code has followed §4.14 since ticket 11. Both orders are safe: the writer either finds the snapshot already waiting when `ch` closes, or blocks until it arrives. One of the documents should be brought in line with the other. I haven't edited either.
+**Open documentation question, for the owner** (no code impact; resolved 2026-11-29, see below). AD10 DR5 steps 3–4 and ADR-0010 close the detail channel and *then* hand over the final snapshot. Spec §4.14 `Finalize` sends the snapshot first (`final <- s`, then `close(ch)`). The code has followed §4.14 since ticket 11. Both orders are safe: the writer either finds the snapshot already waiting when `ch` closes, or blocks until it arrives. One of the documents should be brought in line with the other. I haven't edited either.
+
+**2026-11-29: finalisation order resolved by the owner (documentation only).** The adopted order is the one the implementation and spec §4.14 use:
+1. the writer gets the final snapshot;
+2. the detail queue is closed;
+3. the writer drains every remaining record;
+4. the writer writes the summary as the last stderr line;
+5. `Finalize` returns the final counters.
+
+`docs/architecture.md` (AD10 DR5) and ADR-0010 each gained a dated clarification saying so. Their original decision text stays as history. The clarification explains why the two orders are equivalent under the reporter lifecycle: the producers have stopped, the writer drains everything before the summary either way, and F is measured from `FinalizeStart`. No reporter code changed. The summary being the last line is proven by `TestSubprocess_StdoutEmptySummaryOnStderr` (exactly the details, then the summary as the final line) and by `assertSummary` in every `TestReporter_DetailAccounting` case (the last write is the summary, including after flush suppression).
