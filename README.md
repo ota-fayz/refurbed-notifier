@@ -121,3 +121,21 @@ Credentials can be given in the URL: `https://user:password@host/path` is sent a
   - diagnostics, by 2048 records of at most 1 KiB.
 
   These bound what is retained, not total process memory.
+
+## Repository layout
+
+| Path | Contents |
+| --- | --- |
+| `*.go` at the root | The library, `package notifier`: one package whose responsibilities are split across files (`config.go`, `client.go`, `worker.go`, `transport.go`, `registry.go`, `shutdown.go`, …). |
+| `*_test.go` at the root | The library's tests, one file per behaviour, such as `admission_test.go`, `delivery_test.go`, `response_body_test.go` and `shutdown_test.go`. |
+| `harness*_test.go` | Shared test infrastructure, in each package that has it. These files contain no ordinary test functions; `cmd/notify/harness_test.go` also defines `TestMain`. |
+| `export_test.go` | Test-only access to unexported code, compiled only into that package's tests. |
+| `cmd/notify/` | The command: `main.go` and `run.go`, plus tests that re-run the test binary as the command in a child process. |
+| `cmd/notify/internal/` | The command's private packages: `cli` (flags), `input` (line reading), `schedule` (ticks), `report` (diagnostics) and `app` (the event loop). |
+| `docs/requirements.md` | Requirements: decisions D1–D29 and the acceptance criteria. |
+| `docs/architecture.md` | Architecture decisions AD1–AD13 and their traceability. |
+| `docs/adr/` | Architecture decision records. |
+| `GLOSSARY.md` | Domain terms. |
+| `.scratch/notifier/` | The technical specification (`spec.md`) and the implementation tickets (`issues/`). |
+| `docs/agents/`, `CLAUDE.md` | Conventions for coding agents working in this repository. |
+| `scripts/lang-checks.sh`, `.github/workflows/ci.yml` | Dependency and Go-version checks, and CI on Ubuntu and macOS with Go 1.26.x and 1.27.x. |
