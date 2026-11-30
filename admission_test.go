@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"runtime"
 	"strings"
 	"sync"
@@ -14,58 +13,6 @@ import (
 
 	notifier "github.com/ota-fayz/refurbed-notifier"
 )
-
-// holdingReceiver holds every request open until the test releases it, one
-// at a time (release) or all at once (releaseAll). status is the answer.
-type holdingReceiver struct {
-	*receiver
-	gate chan struct{}
-	once sync.Once
-}
-
-func newHoldingReceiver(status int) *holdingReceiver {
-	h := &holdingReceiver{gate: make(chan struct{})}
-	h.receiver = &receiver{respond: func(w http.ResponseWriter, r *http.Request) {
-		<-h.gate
-		w.WriteHeader(status)
-	}}
-	return h
-}
-
-// release lets exactly one held request answer.
-func (h *holdingReceiver) release() { h.gate <- struct{}{} }
-
-// releaseAll lets every held and later request answer at once.
-func (h *holdingReceiver) releaseAll() { h.once.Do(func() { close(h.gate) }) }
-
-// newHeldEnv builds a client whose receiver holds requests. When the test
-// ends, also after a Fatalf, the receiver is released and the client closed,
-// so no held request or worker outlives the test (in a bubble that would be a
-// deadlock panic instead of a clean failure). Close is joinable: a test that
-// closes the client itself is unaffected.
-func newHeldEnv(t *testing.T, cfg notifier.Config, status int) (*env, *holdingReceiver) {
-	t.Helper()
-	h := newHoldingReceiver(status)
-	e := newEnv(t, cfg, h.receiver)
-	t.Cleanup(func() {
-		h.releaseAll()
-		e.client.Close(context.Background())
-	})
-	return e, h
-}
-
-// fillInFlight admits C messages and waits until all C are held at the
-// receiver, so every worker is busy.
-func fillInFlight(t *testing.T, e *env, C int) {
-	t.Helper()
-	for i := range C {
-		mustNotify(t, e.client, fmt.Appendf(nil, "inflight-%d", i))
-	}
-	synctest.Wait()
-	if n := len(e.recv.Requests()); n != C {
-		t.Fatalf("%d requests in flight at the receiver, want C = %d", n, C)
-	}
-}
 
 // admitUntilFull calls Notify with msg until it is refused and returns how
 // many were admitted (capped at limit to stay bounded if the budget leaks).
@@ -740,4 +687,29 @@ func TestConcurrentNotify_Race(t *testing.T) {
 		t.Errorf("%d outcomes for %d admitted messages, want exactly one each", got, counts[nil])
 	}
 	t.Logf("admitted %d, queue full %d, closed %d", counts[nil], counts[notifier.ErrQueueFull], counts[notifier.ErrClosed])
+}
+
+// LIB-N5: with per-request latency d, requests run in parallel: more than one
+// is in flight, and N messages take ⌈N/C⌉·d rather than N·d.
+func TestParallelDelivery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const n, C, d = 16, 4, 100 * time.Millisecond
+		e := newEnv(t, notifier.Config{MaxConcurrency: C}, slowReceiver(d))
+		start := time.Now()
+		for i := range n {
+			mustNotify(t, e.client, fmt.Appendf(nil, "m%d", i))
+		}
+		e.closeClient(t)
+		elapsed := time.Since(start)
+
+		if got := e.recv.MaxInFlight(); got <= 1 || got > C {
+			t.Errorf("max in flight = %d, want between 2 and %d", got, C)
+		}
+		if want := ((n + C - 1) / C) * d; elapsed != want {
+			t.Errorf("elapsed = %v, want ⌈N/C⌉·d = %v (N·d would be %v)", elapsed, want, n*d)
+		}
+		if got := e.outcomes.Count(notifier.OutcomeDelivered); got != n {
+			t.Errorf("delivered = %d, want %d", got, n)
+		}
+	})
 }

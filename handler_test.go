@@ -1,11 +1,9 @@
 package notifier_test
 
 import (
-	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
-	"io"
-	"net"
 	"net/http"
 	"slices"
 	"strings"
@@ -118,38 +116,6 @@ func TestNoGoroutinePerFailure(t *testing.T) {
 	})
 }
 
-// blockingHandler is an ErrorHandler that blocks until releaseAll and
-// tracks how many invocations run at once. Its handle method gives the
-// goroutine-profile check an exact frame name to look for.
-type blockingHandler struct {
-	mu                  sync.Mutex
-	active, peak, calls int
-	release             chan struct{}
-	once                sync.Once
-}
-
-func newBlockingHandler() *blockingHandler { return &blockingHandler{release: make(chan struct{})} }
-
-func (h *blockingHandler) handle(notifier.Failure) {
-	h.mu.Lock()
-	h.active++
-	h.calls++
-	h.peak = max(h.peak, h.active)
-	h.mu.Unlock()
-	<-h.release
-	h.mu.Lock()
-	h.active--
-	h.mu.Unlock()
-}
-
-func (h *blockingHandler) releaseAll() { h.once.Do(func() { close(h.release) }) }
-
-func (h *blockingHandler) stats() (active, peak, calls int) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.active, h.peak, h.calls
-}
-
 // checkHandlerStacks is the spec §5.3 goroutine-profile check: exactly c
 // stacks contain (*Client).worker, and the handler frame appears only
 // inside those stacks.
@@ -180,96 +146,87 @@ func checkHandlerStacks(t *testing.T, c int) {
 	}
 }
 
-// LIB-F6e: against receivers that fail every request, each admitted message
-// produces exactly one POST and one handler call, never a second POST.
-func TestOneAttemptPerAdmission(t *testing.T) {
-	const N = 12
-	t.Run("500", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			e := newEnv(t, notifier.Config{MaxConcurrency: 3}, always500())
-			for i := range N {
-				mustNotify(t, e.client, fmt.Appendf(nil, "m%02d", i))
-			}
-			e.closeClient(t)
-			assertOnePostEach(t, requestBodies(e.recv.Requests()), failureMessages(e.failed.All()), N)
-		})
-	})
-	t.Run("reset after reading the request", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			var mu sync.Mutex
-			var bodies []string
-			e := newEnvWith(t, notifier.Config{MaxConcurrency: 3}, func(m *memnet) {
-				serveRaw(t, m, func(c net.Conn) {
-					defer c.Close() // reset: close without any response
-					req, err := http.ReadRequest(bufio.NewReader(c))
-					if err != nil {
-						return
-					}
-					b, _ := io.ReadAll(req.Body)
-					mu.Lock()
-					bodies = append(bodies, string(b))
-					mu.Unlock()
-				})
-			})
-			for i := range N {
-				mustNotify(t, e.client, fmt.Appendf(nil, "m%02d", i))
-			}
-			e.closeClient(t)
-			mu.Lock()
-			defer mu.Unlock()
-			slices.Sort(bodies)
-			assertOnePostEach(t, bodies, failureMessages(e.failed.All()), N)
-			for _, f := range e.failed.All() {
-				if !isCategory2(f.Cause()) {
-					t.Errorf("%q: cause %v is not category 2", f.Message(), f.Cause())
-				}
-			}
-		})
-	})
-}
-
-// assertOnePostEach checks requests == admitted == handler calls, message by
-// message (both slices sorted).
-func assertOnePostEach(t *testing.T, posts, handled []string, n int) {
-	t.Helper()
-	var want []string
-	for i := range n {
-		want = append(want, fmt.Sprintf("m%02d", i))
-	}
-	if !slices.Equal(posts, want) {
-		t.Errorf("POSTs seen = %q, want each admitted message exactly once: %q", posts, want)
-	}
-	if !slices.Equal(handled, want) {
-		t.Errorf("handler calls = %q, want each admitted message exactly once", handled)
-	}
-}
-
-// D3 clarification (spec §5.11): with a one-shot body, a reused HTTP/1
-// connection that fails before writing a byte is not retried. The message is
-// one category-2 failure; the receiver never sees it, and no second
-// connection is dialled for it. (The accepted cost of F2.)
-func TestHTTP1_ReusedConnPreWriteFailureIsCat2(t *testing.T) {
+// LIB-F6b: each failed attempt calls the handler exactly once, with the
+// payload snapshot and a categorised cause; a delivered message never does.
+func TestDeliveryError_OncePerFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		e := newEnv(t, notifier.Config{MaxConcurrency: 1}, &receiver{})
-		mustNotify(t, e.client, []byte("first"))
-		synctest.Wait() // delivered; its connection is idle in the pool
-		if e.outcomes.Count(notifier.OutcomeDelivered) != 1 || e.net.Total() != 1 {
-			t.Fatalf("setup: delivered=%d dials=%d, want 1 and 1", e.outcomes.Count(notifier.OutcomeDelivered), e.net.Total())
+		failPrefixed := &receiver{respond: func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(bodyOf(r), "fail") {
+				w.WriteHeader(http.StatusInternalServerError)
+			}
+		}}
+		e := newEnv(t, notifier.Config{MaxConcurrency: 3}, failPrefixed)
+		for _, m := range []string{"ok-1", "fail-1", "ok-2", "fail-2", "ok-3", "fail-3", "fail-4"} {
+			mustNotify(t, e.client, []byte(m))
 		}
-
-		e.net.FailNextWrite(0) // the pooled connection that delivered "first"
-		mustNotify(t, e.client, []byte("second"))
 		e.closeClient(t)
 
 		fs := e.failed.All()
-		if len(fs) != 1 || string(fs[0].Message()) != "second" || !isCategory2(fs[0].Cause()) {
-			t.Fatalf("handler got %v, want one category-2 failure for %q", fs, "second")
+		if got, want := failureMessages(fs), []string{"fail-1", "fail-2", "fail-3", "fail-4"}; !slices.Equal(got, want) {
+			t.Errorf("handler payloads = %q, want %q (each failure exactly once, no delivered message)", got, want)
 		}
-		if got := requestBodies(e.recv.Requests()); !slices.Equal(got, []string{"first"}) {
-			t.Errorf("receiver saw %q, want only %q", got, "first")
+		for _, f := range fs {
+			var se *notifier.HTTPStatusError
+			if !errors.As(f.Cause(), &se) || se.StatusCode != 500 {
+				t.Errorf("cause for %q = %v, want *HTTPStatusError{500}", f.Message(), f.Cause())
+			}
 		}
-		if n := e.net.Total(); n != 1 {
-			t.Errorf("dials = %d, want 1 (no new connection for the failed message)", n)
+		if got := e.outcomes.Count(notifier.OutcomeDelivered); got != 3 {
+			t.Errorf("delivered = %d, want 3", got)
+		}
+		if got := e.outcomes.Count(notifier.OutcomeCategory1); got != 4 {
+			t.Errorf("category-1 outcomes = %d, want 4", got)
+		}
+	})
+}
+
+// LIB-NIL3: nil and empty messages both reach the handler with len == 0.
+// Nil-ness is deliberately not asserted (D25).
+func TestNil_FailureLenZero(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newEnv(t, notifier.Config{}, always500())
+		mustNotify(t, e.client, nil)
+		mustNotify(t, e.client, []byte{})
+		e.closeClient(t)
+		fs := e.failed.All()
+		if len(fs) != 2 {
+			t.Fatalf("handler called %d times, want 2", len(fs))
+		}
+		for _, f := range fs {
+			if len(f.Message()) != 0 {
+				t.Errorf("payload length = %d, want 0", len(f.Message()))
+			}
+		}
+	})
+}
+
+// LIB-C3: identical content submitted twice, one copy failing, gives exactly
+// one handler call carrying that content. Which submission failed is not
+// identified (correlation is by content only, D12).
+func TestDuplicatePayloads(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var mu sync.Mutex
+		seen := 0
+		failFirst := &receiver{respond: func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			seen++
+			first := seen == 1
+			mu.Unlock()
+			if first {
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}
+		}}
+		e := newEnv(t, notifier.Config{}, failFirst)
+		dup := []byte("same content")
+		mustNotify(t, e.client, dup)
+		mustNotify(t, e.client, dup)
+		e.closeClient(t)
+		fs := e.failed.All()
+		if len(fs) != 1 || !bytes.Equal(fs[0].Message(), dup) {
+			t.Fatalf("handler got %v, want exactly one failure carrying %q", fs, dup)
+		}
+		if n := len(e.recv.Requests()); n != 2 {
+			t.Errorf("receiver saw %d requests, want 2", n)
 		}
 	})
 }

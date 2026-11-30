@@ -5,9 +5,7 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -60,49 +58,6 @@ func startLines(t *testing.T, recv *collector, n int, opts ...childOption) *chil
 	t.Helper()
 	input := strings.Join(sortedLines("line", n), "\n") + "\n"
 	return startChild(t, []string{"--url", recv.URL, "-i", testInterval}, fromFile(writeInput(t, input)), opts...)
-}
-
-// awaitReceived waits until recv has received n requests.
-func awaitReceived(t *testing.T, recv *collector, n int, timeout time.Duration) {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for recv.Received() < n {
-		if time.Now().After(deadline) {
-			t.Fatalf("receiver got %d requests within %v, want %d", recv.Received(), timeout, n)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-}
-
-// summaryIn returns the summary line in stderr output, or "".
-func summaryIn(stderr string) string {
-	for _, line := range strings.Split(stderr, "\n") {
-		if strings.HasPrefix(line, "notify: summary: ") {
-			return line
-		}
-	}
-	return ""
-}
-
-// counter returns the value of name=N in a summary line, or -1.
-func counter(summary, name string) int {
-	m := regexp.MustCompile(` ` + name + `=(\d+)`).FindStringSubmatch(summary)
-	if m == nil {
-		return -1
-	}
-	n, _ := strconv.Atoi(m[1])
-	return n
-}
-
-// exitStatus fails unless the child exited by itself (not by a signal such
-// as SIGPIPE) and returns its status.
-func exitStatus(t *testing.T, c *child) int {
-	t.Helper()
-	code := c.wait(exitTimeout)
-	if !c.state.Exited() {
-		t.Fatalf("child ended by %v, want it to exit by itself", c.state)
-	}
-	return code
 }
 
 // failingLines is many lines, so the details overflow a pipe buffer and

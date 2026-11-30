@@ -1,26 +1,20 @@
 package notifier_test
 
 import (
-	"crypto/tls"
+	"bufio"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	notifier "github.com/ota-fayz/refurbed-notifier"
 )
-
-const h2Timeout = 5 * time.Second
-
-// newEnvH2Raw builds an HTTPS client against a raw HTTP/2 receiver.
-func newEnvH2Raw(t *testing.T, cfg notifier.Config, h *h2Receiver) *env {
-	t.Helper()
-	if cfg.RequestTimeout == 0 {
-		cfg.RequestTimeout = h2Timeout
-	}
-	return newEnvTLS(t, cfg, func(m *memnet, cert tls.Certificate) { h.serve(t, m, cert) })
-}
 
 // noReplayCase sends an optional warm-up and then one target message that
 // the receiver answers with reply. It returns once the target has failed and
@@ -151,5 +145,166 @@ func TestTransportRetry_OnlyUnconsumedBody(t *testing.T) {
 			waitOutResends()
 			closeAndAssertOneFailedRequest(t, e, h, 1)
 		})
+	})
+}
+
+// processedCounts counts how often the receiver processed each payload.
+func processedCounts(e *env) map[string]int {
+	out := map[string]int{}
+	for _, r := range e.recv.Requests() {
+		out[string(r.Body)]++
+	}
+	return out
+}
+
+// OQ-7 decision (LIB-F6e, LIB-F6b, LIB-L4): against an HTTP/2 receiver
+// whose concurrent-stream limit is below C, refusals are category 2 and
+// never retried, no message is processed twice, and accounting is exact.
+// Neither the number of refusals nor success is asserted: zero failures is a
+// valid outcome. The hanging variant gives category-2 failures after
+// processing, which is why category 2 is not "safe to resubmit"; that count
+// is logged, not asserted.
+func TestHTTP2StreamLimit_UnconfirmedNeverDuplicated(t *testing.T) {
+	for _, b := range []receiverBehaviour{slow, hanging} {
+		for _, limit := range []int{1, 2} {
+			for _, C := range []int{1, 2, 4, 16} {
+				t.Run(fmt.Sprintf("%s/limit=%d/C=%d", b, limit, C), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						e := newEnvHTTPS(t, notifier.Config{MaxConcurrency: C, RequestTimeout: h2Timeout}, behaving(b), streamLimit(limit))
+						n := 10 * C
+						for i := range n {
+							mustNotify(t, e.client, fmt.Appendf(nil, "msg-%03d", i))
+						}
+						e.closeClient(t)
+
+						processed := processedCounts(e)
+						for payload, k := range processed {
+							if k > 1 {
+								t.Errorf("%s processed %d times, want at most once", payload, k)
+							}
+						}
+						failed := map[string]bool{}
+						for _, f := range e.failed.All() {
+							if !isCategory2(f.Cause()) {
+								t.Errorf("%s: cause %v, want category 2", f.Message(), f.Cause())
+							}
+							if failed[string(f.Message())] {
+								t.Errorf("%s reported twice", f.Message())
+							}
+							failed[string(f.Message())] = true
+						}
+						delivered := e.outcomes.Count(notifier.OutcomeDelivered)
+						if delivered+len(failed) != n || e.outcomes.Total() != n {
+							t.Errorf("delivered %d + failed %d (outcomes %d), want exactly %d", delivered, len(failed), e.outcomes.Total(), n)
+						}
+						for i := range n {
+							if payload := fmt.Sprintf("msg-%03d", i); !failed[payload] && processed[payload] != 1 {
+								t.Errorf("%s delivered but processed %d times", payload, processed[payload])
+							}
+						}
+						processedButFailed := 0
+						for payload := range failed {
+							processedButFailed += processed[payload]
+						}
+						t.Logf("%s, limit %d, C = %d: %d delivered, %d category 2, of which %d had been processed",
+							b, limit, C, delivered, len(failed), processedButFailed)
+					})
+				})
+			}
+		}
+	}
+}
+
+// LIB-F6e: against receivers that fail every request, each admitted message
+// produces exactly one POST and one handler call, never a second POST.
+func TestOneAttemptPerAdmission(t *testing.T) {
+	const N = 12
+	t.Run("500", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			e := newEnv(t, notifier.Config{MaxConcurrency: 3}, always500())
+			for i := range N {
+				mustNotify(t, e.client, fmt.Appendf(nil, "m%02d", i))
+			}
+			e.closeClient(t)
+			assertOnePostEach(t, requestBodies(e.recv.Requests()), failureMessages(e.failed.All()), N)
+		})
+	})
+	t.Run("reset after reading the request", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var mu sync.Mutex
+			var bodies []string
+			e := newEnvWith(t, notifier.Config{MaxConcurrency: 3}, func(m *memnet) {
+				serveRaw(t, m, func(c net.Conn) {
+					defer c.Close() // reset: close without any response
+					req, err := http.ReadRequest(bufio.NewReader(c))
+					if err != nil {
+						return
+					}
+					b, _ := io.ReadAll(req.Body)
+					mu.Lock()
+					bodies = append(bodies, string(b))
+					mu.Unlock()
+				})
+			})
+			for i := range N {
+				mustNotify(t, e.client, fmt.Appendf(nil, "m%02d", i))
+			}
+			e.closeClient(t)
+			mu.Lock()
+			defer mu.Unlock()
+			slices.Sort(bodies)
+			assertOnePostEach(t, bodies, failureMessages(e.failed.All()), N)
+			for _, f := range e.failed.All() {
+				if !isCategory2(f.Cause()) {
+					t.Errorf("%q: cause %v is not category 2", f.Message(), f.Cause())
+				}
+			}
+		})
+	})
+}
+
+// assertOnePostEach checks requests == admitted == handler calls, message by
+// message (both slices sorted).
+func assertOnePostEach(t *testing.T, posts, handled []string, n int) {
+	t.Helper()
+	var want []string
+	for i := range n {
+		want = append(want, fmt.Sprintf("m%02d", i))
+	}
+	if !slices.Equal(posts, want) {
+		t.Errorf("POSTs seen = %q, want each admitted message exactly once: %q", posts, want)
+	}
+	if !slices.Equal(handled, want) {
+		t.Errorf("handler calls = %q, want each admitted message exactly once", handled)
+	}
+}
+
+// D3 clarification (spec §5.11): with a one-shot body, a reused HTTP/1
+// connection that fails before writing a byte is not retried. The message is
+// one category-2 failure; the receiver never sees it, and no second
+// connection is dialled for it. (The accepted cost of F2.)
+func TestHTTP1_ReusedConnPreWriteFailureIsCat2(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newEnv(t, notifier.Config{MaxConcurrency: 1}, &receiver{})
+		mustNotify(t, e.client, []byte("first"))
+		synctest.Wait() // delivered; its connection is idle in the pool
+		if e.outcomes.Count(notifier.OutcomeDelivered) != 1 || e.net.Total() != 1 {
+			t.Fatalf("setup: delivered=%d dials=%d, want 1 and 1", e.outcomes.Count(notifier.OutcomeDelivered), e.net.Total())
+		}
+
+		e.net.FailNextWrite(0) // the pooled connection that delivered "first"
+		mustNotify(t, e.client, []byte("second"))
+		e.closeClient(t)
+
+		fs := e.failed.All()
+		if len(fs) != 1 || string(fs[0].Message()) != "second" || !isCategory2(fs[0].Cause()) {
+			t.Fatalf("handler got %v, want one category-2 failure for %q", fs, "second")
+		}
+		if got := requestBodies(e.recv.Requests()); !slices.Equal(got, []string{"first"}) {
+			t.Errorf("receiver saw %q, want only %q", got, "first")
+		}
+		if n := e.net.Total(); n != 1 {
+			t.Errorf("dials = %d, want 1 (no new connection for the failed message)", n)
+		}
 	})
 }

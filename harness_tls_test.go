@@ -92,3 +92,9 @@ func newEnvHTTPS(t *testing.T, cfg notifier.Config, recv *receiver, srvConfig fu
 func streamLimit(n int) func(*http.Server) {
 	return func(s *http.Server) { s.HTTP2 = &http.HTTP2Config{MaxConcurrentStreams: n} }
 }
+
+// http1OnlyTLS makes the TLS server offer only http/1.1 in ALPN.
+func http1OnlyTLS(s *http.Server) {
+	s.Protocols = new(http.Protocols)
+	s.Protocols.SetHTTP1(true)
+}

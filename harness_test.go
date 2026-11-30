@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	notifier "github.com/ota-fayz/refurbed-notifier"
@@ -556,4 +558,128 @@ func goroutineStacks() []string {
 	var b bytes.Buffer
 	pprof.Lookup("goroutine").WriteTo(&b, 2)
 	return strings.Split(b.String(), "\n\n")
+}
+
+// holdingReceiver holds every request open until the test releases it, one
+// at a time (release) or all at once (releaseAll). status is the answer.
+type holdingReceiver struct {
+	*receiver
+	gate chan struct{}
+	once sync.Once
+}
+
+func newHoldingReceiver(status int) *holdingReceiver {
+	h := &holdingReceiver{gate: make(chan struct{})}
+	h.receiver = &receiver{respond: func(w http.ResponseWriter, r *http.Request) {
+		<-h.gate
+		w.WriteHeader(status)
+	}}
+	return h
+}
+
+// release lets exactly one held request answer.
+func (h *holdingReceiver) release() { h.gate <- struct{}{} }
+
+// releaseAll lets every held and later request answer at once.
+func (h *holdingReceiver) releaseAll() { h.once.Do(func() { close(h.gate) }) }
+
+// newHeldEnv builds a client whose receiver holds requests. When the test
+// ends, also after a Fatalf, the receiver is released and the client closed,
+// so no held request or worker outlives the test (in a bubble that would be a
+// deadlock panic instead of a clean failure). Close is joinable: a test that
+// closes the client itself is unaffected.
+func newHeldEnv(t *testing.T, cfg notifier.Config, status int) (*env, *holdingReceiver) {
+	t.Helper()
+	h := newHoldingReceiver(status)
+	e := newEnv(t, cfg, h.receiver)
+	t.Cleanup(func() {
+		h.releaseAll()
+		e.client.Close(context.Background())
+	})
+	return e, h
+}
+
+// fillInFlight admits C messages and waits until all C are held at the
+// receiver, so every worker is busy.
+func fillInFlight(t *testing.T, e *env, C int) {
+	t.Helper()
+	for i := range C {
+		mustNotify(t, e.client, fmt.Appendf(nil, "inflight-%d", i))
+	}
+	synctest.Wait()
+	if n := len(e.recv.Requests()); n != C {
+		t.Fatalf("%d requests in flight at the receiver, want C = %d", n, C)
+	}
+}
+
+func slowReceiver(d time.Duration) *receiver {
+	return &receiver{respond: func(w http.ResponseWriter, r *http.Request) { time.Sleep(d) }}
+}
+
+// blockingHandler is an ErrorHandler that blocks until releaseAll and
+// tracks how many invocations run at once. Its handle method gives the
+// goroutine-profile check an exact frame name to look for.
+type blockingHandler struct {
+	mu                  sync.Mutex
+	active, peak, calls int
+	release             chan struct{}
+	once                sync.Once
+}
+
+func newBlockingHandler() *blockingHandler { return &blockingHandler{release: make(chan struct{})} }
+
+func (h *blockingHandler) handle(notifier.Failure) {
+	h.mu.Lock()
+	h.active++
+	h.calls++
+	h.peak = max(h.peak, h.active)
+	h.mu.Unlock()
+	<-h.release
+	h.mu.Lock()
+	h.active--
+	h.mu.Unlock()
+}
+
+func (h *blockingHandler) releaseAll() { h.once.Do(func() { close(h.release) }) }
+
+func (h *blockingHandler) stats() (active, peak, calls int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.active, h.peak, h.calls
+}
+
+// bubbleGoroutines returns the stacks of this synctest bubble's goroutines.
+func bubbleGoroutines() []string {
+	var out []string
+	for _, g := range goroutineStacks() {
+		if header, _, _ := strings.Cut(g, "\n"); strings.Contains(header, "synctest bubble") {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
+// clientFrames are frames that only a live client connection or the library
+// itself runs.
+var clientFrames = []string{
+	"net/http.(*persistConn)",
+	"net/http.(*http2ClientConn)",
+	"net/http.(*http2clientConnReadLoop)",
+	"net/http.(*Transport).dialConn",
+	"github.com/ota-fayz/refurbed-notifier.(",
+}
+
+// assertNoClientGoroutines checks, after synctest.Wait, that no goroutine of
+// the bubble still runs client-connection or library code.
+func assertNoClientGoroutines(t *testing.T) {
+	t.Helper()
+	synctest.Wait()
+	for _, g := range bubbleGoroutines() {
+		for _, f := range clientFrames {
+			if strings.Contains(g, f) {
+				t.Errorf("a goroutine still runs %s after Close:\n%s", f, g)
+				break
+			}
+		}
+	}
 }
