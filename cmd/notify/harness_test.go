@@ -16,7 +16,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -312,4 +314,83 @@ func writeInput(t *testing.T, content string) string {
 		t.Fatal(err)
 	}
 	return p
+}
+
+const (
+	testInterval = "50ms"           // short ticks keep the subprocess tests fast
+	exitTimeout  = 10 * time.Second // generous bound for a child to exit by itself
+)
+
+// sortedLines returns n lines named prefix-NNN, sorted, for comparison with
+// collector.Bodies.
+func sortedLines(prefix string, n int) []string {
+	out := make([]string, n)
+	for i := range n {
+		out[i] = fmt.Sprintf("%s-%03d", prefix, i)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// awaitReceived waits until recv has received n requests.
+func awaitReceived(t *testing.T, recv *collector, n int, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for recv.Received() < n {
+		if time.Now().After(deadline) {
+			t.Fatalf("receiver got %d requests within %v, want %d", recv.Received(), timeout, n)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// summaryIn returns the summary line in stderr output, or "".
+func summaryIn(stderr string) string {
+	for _, line := range strings.Split(stderr, "\n") {
+		if strings.HasPrefix(line, "notify: summary: ") {
+			return line
+		}
+	}
+	return ""
+}
+
+// counter returns the value of name=N in a summary line, or -1.
+func counter(summary, name string) int {
+	m := regexp.MustCompile(` ` + name + `=(\d+)`).FindStringSubmatch(summary)
+	if m == nil {
+		return -1
+	}
+	n, _ := strconv.Atoi(m[1])
+	return n
+}
+
+// exitStatus fails unless the child exited by itself (not by a signal such
+// as SIGPIPE) and returns its status.
+func exitStatus(t *testing.T, c *child) int {
+	t.Helper()
+	code := c.wait(exitTimeout)
+	if !c.state.Exited() {
+		t.Fatalf("child ended by %v, want it to exit by itself", c.state)
+	}
+	return code
+}
+
+// hangingReceiver answers no request: each one waits until the client gives
+// up on it, or the test ends. It records the messages.
+func hangingReceiver(t *testing.T) *collector {
+	t.Helper()
+	release := make(chan struct{})
+	c := newReceiver(t, func(_ http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	})
+	t.Cleanup(func() { close(release) }) // runs before the server closes
+	return c
+}
+
+// fileInput returns an input that is a file holding content.
+func fileInput(content string) func(*testing.T) childInput {
+	return func(t *testing.T) childInput { return fromFile(writeInput(t, content)) }
 }

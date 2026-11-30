@@ -8,21 +8,6 @@ import (
 	notifier "github.com/ota-fayz/refurbed-notifier"
 )
 
-// hangingReceiver answers no request: each one waits until the client gives
-// up on it, or the test ends. It records the messages.
-func hangingReceiver(t *testing.T) *collector {
-	t.Helper()
-	release := make(chan struct{})
-	c := newReceiver(t, func(_ http.ResponseWriter, r *http.Request) {
-		select {
-		case <-r.Context().Done():
-		case <-release:
-		}
-	})
-	t.Cleanup(func() { close(release) }) // runs before the server closes
-	return c
-}
-
 // EXE-X2 (D20, D21): each kind of failure on its own gives exit 1: a non-2xx
 // response, a request timeout (the library's default 5 s), a line too
 // large, a line of invalid UTF-8, and a stdin read error (stdin is a
@@ -69,11 +54,6 @@ func TestSubprocess_Exit1Cases(t *testing.T) {
 			}
 		})
 	}
-}
-
-// fileInput returns an input that is a file holding content.
-func fileInput(content string) func(*testing.T) childInput {
-	return func(t *testing.T) childInput { return fromFile(writeInput(t, content)) }
 }
 
 // failureCounters is the sum of the summary's failure counters.

@@ -8,22 +8,6 @@ import (
 	"time"
 )
 
-const (
-	testInterval = "50ms"           // short ticks keep the subprocess tests fast
-	exitTimeout  = 10 * time.Second // generous bound for a child to exit by itself
-)
-
-// sortedLines returns n lines named prefix-NNN, sorted, for comparison with
-// collector.Bodies.
-func sortedLines(prefix string, n int) []string {
-	out := make([]string, n)
-	for i := range n {
-		out[i] = fmt.Sprintf("%s-%03d", prefix, i)
-	}
-	slices.Sort(out)
-	return out
-}
-
 // notifyUntilExit runs notify against recv with the test interval, waits for
 // it to exit by itself, and fails unless the exit status is 0.
 func notifyUntilExit(t *testing.T, recv *collector, in childInput) *child {
