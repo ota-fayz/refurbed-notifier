@@ -12,10 +12,6 @@ import (
 	notifier "github.com/ota-fayz/refurbed-notifier"
 )
 
-func slowReceiver(d time.Duration) *receiver {
-	return &receiver{respond: func(w http.ResponseWriter, r *http.Request) { time.Sleep(d) }}
-}
-
 // LIB-L2: with a healthy receiver and a non-expiring context, Close returns
 // nil only after every admitted message was delivered (D6).
 func TestClose_FullDrain(t *testing.T) {

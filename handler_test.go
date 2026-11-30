@@ -118,38 +118,6 @@ func TestNoGoroutinePerFailure(t *testing.T) {
 	})
 }
 
-// blockingHandler is an ErrorHandler that blocks until releaseAll and
-// tracks how many invocations run at once. Its handle method gives the
-// goroutine-profile check an exact frame name to look for.
-type blockingHandler struct {
-	mu                  sync.Mutex
-	active, peak, calls int
-	release             chan struct{}
-	once                sync.Once
-}
-
-func newBlockingHandler() *blockingHandler { return &blockingHandler{release: make(chan struct{})} }
-
-func (h *blockingHandler) handle(notifier.Failure) {
-	h.mu.Lock()
-	h.active++
-	h.calls++
-	h.peak = max(h.peak, h.active)
-	h.mu.Unlock()
-	<-h.release
-	h.mu.Lock()
-	h.active--
-	h.mu.Unlock()
-}
-
-func (h *blockingHandler) releaseAll() { h.once.Do(func() { close(h.release) }) }
-
-func (h *blockingHandler) stats() (active, peak, calls int) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.active, h.peak, h.calls
-}
-
 // checkHandlerStacks is the spec §5.3 goroutine-profile check: exactly c
 // stacks contain (*Client).worker, and the handler frame appears only
 // inside those stacks.

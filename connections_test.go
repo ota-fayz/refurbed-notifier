@@ -16,42 +16,6 @@ import (
 	notifier "github.com/ota-fayz/refurbed-notifier"
 )
 
-// bubbleGoroutines returns the stacks of this synctest bubble's goroutines.
-func bubbleGoroutines() []string {
-	var out []string
-	for _, g := range goroutineStacks() {
-		if header, _, _ := strings.Cut(g, "\n"); strings.Contains(header, "synctest bubble") {
-			out = append(out, g)
-		}
-	}
-	return out
-}
-
-// clientFrames are frames that only a live client connection or the library
-// itself runs.
-var clientFrames = []string{
-	"net/http.(*persistConn)",
-	"net/http.(*http2ClientConn)",
-	"net/http.(*http2clientConnReadLoop)",
-	"net/http.(*Transport).dialConn",
-	"github.com/ota-fayz/refurbed-notifier.(",
-}
-
-// assertNoClientGoroutines checks, after synctest.Wait, that no goroutine of
-// the bubble still runs client-connection or library code.
-func assertNoClientGoroutines(t *testing.T) {
-	t.Helper()
-	synctest.Wait()
-	for _, g := range bubbleGoroutines() {
-		for _, f := range clientFrames {
-			if strings.Contains(g, f) {
-				t.Errorf("a goroutine still runs %s after Close:\n%s", f, g)
-				break
-			}
-		}
-	}
-}
-
 // largeBodyReceiver answers 200 with a 1 MiB body, far above L, so the
 // client closes the body early. (Go 1.27 then drains up to 256 KiB after
 // Close; Go 1.26 does not. Both versions run in CI.)
@@ -59,12 +23,6 @@ func largeBodyReceiver() *receiver {
 	return &receiver{respond: func(w http.ResponseWriter, r *http.Request) {
 		w.Write(bytes.Repeat([]byte("b"), 1<<20))
 	}}
-}
-
-// http1OnlyTLS makes the TLS server offer only http/1.1 in ALPN.
-func http1OnlyTLS(s *http.Server) {
-	s.Protocols = new(http.Protocols)
-	s.Protocols.SetHTTP1(true)
 }
 
 // clientPath is one of the three client paths of LIB-T1.

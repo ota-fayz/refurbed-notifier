@@ -1,7 +1,6 @@
 package notifier_test
 
 import (
-	"crypto/tls"
 	"fmt"
 	"strings"
 	"testing"
@@ -10,17 +9,6 @@ import (
 
 	notifier "github.com/ota-fayz/refurbed-notifier"
 )
-
-const h2Timeout = 5 * time.Second
-
-// newEnvH2Raw builds an HTTPS client against a raw HTTP/2 receiver.
-func newEnvH2Raw(t *testing.T, cfg notifier.Config, h *h2Receiver) *env {
-	t.Helper()
-	if cfg.RequestTimeout == 0 {
-		cfg.RequestTimeout = h2Timeout
-	}
-	return newEnvTLS(t, cfg, func(m *memnet, cert tls.Certificate) { h.serve(t, m, cert) })
-}
 
 // noReplayCase sends an optional warm-up and then one target message that
 // the receiver answers with reply. It returns once the target has failed and

@@ -14,6 +14,9 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"time"
+
+	notifier "github.com/ota-fayz/refurbed-notifier"
 )
 
 const (
@@ -235,4 +238,15 @@ func (h *h2Receiver) serveConn(c net.Conn) {
 		case h2Hold: // nothing is sent; the stream stays open
 		}
 	}
+}
+
+const h2Timeout = 5 * time.Second
+
+// newEnvH2Raw builds an HTTPS client against a raw HTTP/2 receiver.
+func newEnvH2Raw(t *testing.T, cfg notifier.Config, h *h2Receiver) *env {
+	t.Helper()
+	if cfg.RequestTimeout == 0 {
+		cfg.RequestTimeout = h2Timeout
+	}
+	return newEnvTLS(t, cfg, func(m *memnet, cert tls.Certificate) { h.serve(t, m, cert) })
 }
