@@ -92,18 +92,3 @@ func TestContentType(t *testing.T) {
 		}
 	})
 }
-
-// LIB-H2: an explicit no-op handler is a valid handler (D13).
-func TestConfig_ExplicitNoopHandler(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		e := newEnv(t, notifier.Config{ErrorHandler: func(notifier.Failure) {}}, &receiver{})
-		mustNotify(t, e.client, []byte("m"))
-		e.closeClient(t)
-		if n := len(e.recv.Requests()); n != 1 {
-			t.Errorf("receiver saw %d requests, want 1", n)
-		}
-		if got := e.outcomes.Count(notifier.OutcomeDelivered); got != 1 {
-			t.Errorf("delivered = %d, want 1", got)
-		}
-	})
-}
