@@ -1,6 +1,6 @@
 # Technical Specification: notifier (back01)
 
-Status: ready-for-agent
+Status: completed (revision 3 implemented through tickets 01–18; the last completed 2026-11-29 after green CI run #30)
 
 Date: 2026-11-27 (revision 2: technical review applied — OQ-1 to OQ-6 decided, Close/handoff race corrected, `http.Protocols` construction corrected, line-assembly capacity bounded; see §9. Followed by a documentation-only correction: `drain` error precedence, revision metadata, error-redaction wording). **Revision 3 (2026-11-28):** toolchain-spike decisions F1 (connection registry) and F2 (non-replayable request bodies) applied; see "Revision 3 scope" below.
 Binding inputs: `docs/requirements.md` (D1–D29, 117 acceptance criteria, AC1–AC12), `docs/architecture.md` (AD1–AD13), `docs/adr/0001`–`0011`, `GLOSSARY.md`, the assignment PDF.

@@ -1,6 +1,6 @@
 # Architecture: notifier (back01)
 
-Status: **Architecture design complete** (2026-11-27). AD1–AD13 are agreed and **binding**, including the dated amendments listed below. `/to-spec` has completed. **Technical Specification revision 2** (`.scratch/notifier/spec.md`) has been drafted and is **awaiting final approval**. `/to-tickets` has **not** been run and is gated on that explicit approval.
+Status: **Architecture design complete** (2026-11-27). AD1–AD13 are agreed and **binding**, including the dated amendments listed below. `/to-spec` and `/to-tickets` have completed. **Technical Specification revision 3** (`.scratch/notifier/spec.md`) is implemented: tickets 01–18 (`.scratch/notifier/issues/`) are completed, the last on 2026-11-29 after green CI run #30.
 
 **Amended 2026-11-27 during the technical-specification review** (`.scratch/notifier/spec.md` §9; reconciliation items R-A7–R-A9 in §5):
 - AD5 H1/H3/H4/H6: `Transport.RoundTrip` without `http.Client`, explicit Basic auth, `MaxResponseHeaderBytes = 64 KiB`, `Transport.Protocols` via setters;
@@ -1163,4 +1163,4 @@ Test kinds:
 - ~~WaitGroup vs. condition variable (AD2, AD3)~~: resolved by R-A9 (mutex counter + `handoffsDone` channel);
 - ~~the choice between `ForceAttemptHTTP2` and `Transport.Protocols` (AD5 H3)~~: resolved, `Transport.Protocols` via setters (spec SD2).
 
-**Architecture Design is complete; AD1–AD13 remain binding.** `/to-spec` has completed. Technical Specification revision 2 (`.scratch/notifier/spec.md`) has been drafted and is awaiting final approval. `/to-tickets` has not been run and is gated on explicit approval.
+**Architecture Design is complete; AD1–AD13 remain binding.** `/to-spec` and `/to-tickets` have completed. Technical Specification revision 3 (`.scratch/notifier/spec.md`) is implemented: tickets 01–18 are completed.
