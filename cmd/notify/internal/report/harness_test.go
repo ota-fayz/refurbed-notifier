@@ -1,5 +1,7 @@
 package report
 
+// Shared test infrastructure: real notifier.Failure values from a real client. No tests.
+
 import (
 	"context"
 	"net/http"

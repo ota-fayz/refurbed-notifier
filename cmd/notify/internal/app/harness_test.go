@@ -1,5 +1,7 @@
 package app
 
+// Shared test infrastructure: the scripted fake Notifier and common assertions. No tests.
+
 import (
 	"context"
 	"fmt"
